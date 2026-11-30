@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Config } from "../../config";
 import { Evaluation } from "./api";
 import { EvaluationHttpClient } from "./client";
+import { buildItemPayload } from "./utils";
 
 describe("Evaluation dataset item name and tags", () => {
   let evaluation: Evaluation;
@@ -66,12 +67,74 @@ describe("Evaluation dataset item name and tags", () => {
       expect(metadata).toEqual({ cost: 1 });
     });
 
-    it("sends a DatasetEntry unchanged", async () => {
+    it("sends only accepted fields for a DatasetEntry (no id or datasetId)", async () => {
       const entry = { id: "e-1", input: "hi", datasetId: "dataset-1", expectedOutput: "ok" };
 
       await evaluation.addDatasetItem("dataset-1", entry);
 
-      expect(sentPayload()).toBe(entry);
+      expect(sentPayload()).toEqual({ input: "hi", expectedOutput: "ok" });
+    });
+
+    it("re-adds a fetched record with its name and tags, without id or datasetId", async () => {
+      const record = {
+        id: "item-1",
+        datasetId: "dataset-1",
+        input: "hi",
+        expectedOutput: "ok",
+        name: "Refund flow",
+        tags: ["a"],
+      };
+
+      await evaluation.addDatasetItem("dataset-2", record);
+
+      expect(sentPayload()).toEqual({
+        input: "hi",
+        expectedOutput: "ok",
+        tags: ["a"],
+        metadata: { scenarioName: "Refund flow" },
+      });
+    });
+  });
+
+  describe("runTestSuite with local items", () => {
+    const contextFor = (item: unknown) =>
+      (evaluation as unknown as { createItemContext: (i: number, item: unknown) => any }).createItemContext(0, item);
+
+    it("sends the name as metadata.scenarioName on the run item", () => {
+      const payload = buildItemPayload(contextFor({ input: "hi", name: "Refund flow" }), "pending");
+
+      expect(payload.metadata).toEqual({ scenarioName: "Refund flow" });
+      expect(payload.datasetItemId).toBeUndefined();
+    });
+
+    it("merges the name into existing metadata, and an explicit scenarioName wins", () => {
+      expect(contextFor({ input: "hi", name: "Refund flow", metadata: { cost: 1 } }).metadata).toEqual({
+        cost: 1,
+        scenarioName: "Refund flow",
+      });
+      expect(
+        contextFor({ input: "hi", name: "From name", metadata: { scenarioName: "From metadata" } }).metadata,
+      ).toEqual({ scenarioName: "From metadata" });
+    });
+
+    it("does not mutate the caller's metadata, and leaves unnamed items unchanged", () => {
+      const metadata = { cost: 1 };
+
+      contextFor({ input: "hi", name: "Refund flow", metadata });
+
+      expect(metadata).toEqual({ cost: 1 });
+      expect(contextFor({ input: "hi", metadata }).metadata).toBe(metadata);
+      expect(contextFor({ input: "hi" }).metadata).toBeUndefined();
+    });
+
+    it("sends a fetched record by id", () => {
+      const payload = buildItemPayload(
+        contextFor({ id: "item-1", datasetId: "dataset-1", input: "hi", name: "Refund flow" }),
+        "pending",
+      );
+
+      expect(payload.datasetItemId).toBe("item-1");
+      expect(payload.metadata).toBeUndefined();
     });
   });
 

@@ -29,6 +29,7 @@ import {
   getSessionIdFromBaggage,
   runSingleEvaluator,
   validateRunInputs,
+  withScenarioName,
 } from "./utils";
 
 /**
@@ -358,7 +359,7 @@ export class Evaluation {
       index: idx,
       itemInput: item.input,
       expectedOutput: item.expectedOutput,
-      metadata: item.metadata,
+      metadata: withScenarioName(item.metadata, item.name),
     };
   }
 
@@ -559,15 +560,22 @@ class Semaphore {
   }
 }
 
+// Only fields the backend accepts: it rejects unknown keys such as a DatasetEntry's id / datasetId.
 function toDatasetItemPayload(
   item: DatasetItem | DatasetEntry,
 ): Record<string, any> {
-  if (!("name" in item)) {
-    return item;
-  }
-  const { name, ...rest } = item;
-  if (!name || rest.metadata?.scenarioName) {
-    return rest;
-  }
-  return { ...rest, metadata: { ...(rest.metadata ?? {}), scenarioName: name } };
+  const metadata = withScenarioName(
+    "metadata" in item ? item.metadata : undefined,
+    "name" in item ? item.name : undefined,
+  );
+  const tags = "tags" in item ? item.tags : undefined;
+
+  return {
+    input: item.input,
+    ...(item.expectedOutput !== undefined
+      ? { expectedOutput: item.expectedOutput }
+      : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }
