@@ -14,6 +14,7 @@ export interface DatasetItem {
   expectedOutput?: any;
   metadata?: Record<string, any>;
   tags?: string[];
+  name?: string;
 }
 
 export interface DatasetRecord {
@@ -21,6 +22,8 @@ export interface DatasetRecord {
   input: any;
   datasetId: string;
   expectedOutput?: any;
+  name?: string;
+  tags?: string[];
 }
 
 export interface Dataset {

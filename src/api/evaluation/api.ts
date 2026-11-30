@@ -12,6 +12,7 @@ import {
   CreateDatasetResponse,
   Dataset,
   DatasetEntry,
+  DatasetItem,
   DatasetRecord,
   EvaluatorConfig,
   GetDatasetItemsResponse,
@@ -87,7 +88,7 @@ export class Evaluation {
    */
   async addDatasetItem(
     datasetId: string,
-    item: DatasetEntry,
+    item: DatasetItem | DatasetEntry,
   ): Promise<AddDatasetItemResponse | null> {
     if (!item.input) {
       NetraLogger.notice("error",
@@ -96,7 +97,10 @@ export class Evaluation {
       return null;
     }
 
-    const response = await this.client.addDatasetItem(datasetId, item);
+    const response = await this.client.addDatasetItem(
+      datasetId,
+      toDatasetItemPayload(item),
+    );
 
     return {
       datasetId: response.datasetId ?? "",
@@ -141,6 +145,12 @@ export class Evaluation {
       const itemId = item?.id;
       const itemInput = item?.input;
       const itemDatasetId = item?.datasetId;
+      // Older backends omit name and tags; tolerate missing or malformed values.
+      const itemName = item?.name;
+      const rawTags = item?.tags;
+      const itemTags: string[] = Array.isArray(rawTags)
+        ? rawTags.filter((tag: unknown): tag is string => typeof tag === "string")
+        : [];
 
       // Notices name the item, never its payload: input often holds prompts or user data.
       const itemLabel = itemId ?? "(no id)";
@@ -167,6 +177,8 @@ export class Evaluation {
           input: itemInput,
           datasetId: itemDatasetId,
           expectedOutput: item?.expectedOutput ?? "",
+          ...(typeof itemName === "string" ? { name: itemName } : {}),
+          tags: itemTags,
         });
       } catch (exc) {
         NetraLogger.notice(
@@ -545,4 +557,17 @@ class Semaphore {
       this.release();
     }
   }
+}
+
+function toDatasetItemPayload(
+  item: DatasetItem | DatasetEntry,
+): Record<string, any> {
+  if (!("name" in item)) {
+    return item;
+  }
+  const { name, ...rest } = item;
+  if (!name || rest.metadata?.scenarioName) {
+    return rest;
+  }
+  return { ...rest, metadata: { ...(rest.metadata ?? {}), scenarioName: name } };
 }
