@@ -12,6 +12,7 @@ import {
   CreateDatasetResponse,
   Dataset,
   DatasetEntry,
+  DatasetItem,
   DatasetRecord,
   EvaluatorConfig,
   GetDatasetItemsResponse,
@@ -28,6 +29,7 @@ import {
   getSessionIdFromBaggage,
   runSingleEvaluator,
   validateRunInputs,
+  withScenarioName,
 } from "./utils";
 
 /**
@@ -87,7 +89,7 @@ export class Evaluation {
    */
   async addDatasetItem(
     datasetId: string,
-    item: DatasetEntry,
+    item: DatasetItem | DatasetEntry,
   ): Promise<AddDatasetItemResponse | null> {
     if (!item.input) {
       NetraLogger.notice("error",
@@ -96,7 +98,10 @@ export class Evaluation {
       return null;
     }
 
-    const response = await this.client.addDatasetItem(datasetId, item);
+    const response = await this.client.addDatasetItem(
+      datasetId,
+      toDatasetItemPayload(item),
+    );
 
     return {
       datasetId: response.datasetId ?? "",
@@ -141,6 +146,12 @@ export class Evaluation {
       const itemId = item?.id;
       const itemInput = item?.input;
       const itemDatasetId = item?.datasetId;
+      // Older backends omit name and tags; tolerate missing or malformed values.
+      const itemName = item?.name;
+      const rawTags = item?.tags;
+      const itemTags: string[] = Array.isArray(rawTags)
+        ? rawTags.filter((tag: unknown): tag is string => typeof tag === "string")
+        : [];
 
       // Notices name the item, never its payload: input often holds prompts or user data.
       const itemLabel = itemId ?? "(no id)";
@@ -167,6 +178,8 @@ export class Evaluation {
           input: itemInput,
           datasetId: itemDatasetId,
           expectedOutput: item?.expectedOutput ?? "",
+          ...(typeof itemName === "string" ? { name: itemName } : {}),
+          tags: itemTags,
         });
       } catch (exc) {
         NetraLogger.notice(
@@ -346,7 +359,7 @@ export class Evaluation {
       index: idx,
       itemInput: item.input,
       expectedOutput: item.expectedOutput,
-      metadata: item.metadata,
+      metadata: withScenarioName(item.metadata, item.name),
     };
   }
 
@@ -545,4 +558,24 @@ class Semaphore {
       this.release();
     }
   }
+}
+
+// Only fields the backend accepts: it rejects unknown keys such as a DatasetEntry's id / datasetId.
+function toDatasetItemPayload(
+  item: DatasetItem | DatasetEntry,
+): Record<string, any> {
+  const metadata = withScenarioName(
+    "metadata" in item ? item.metadata : undefined,
+    "name" in item ? item.name : undefined,
+  );
+  const tags = "tags" in item ? item.tags : undefined;
+
+  return {
+    input: item.input,
+    ...(item.expectedOutput !== undefined
+      ? { expectedOutput: item.expectedOutput }
+      : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }
