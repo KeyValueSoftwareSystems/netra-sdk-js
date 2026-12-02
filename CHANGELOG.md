@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-02
+
+### Added
+
+- **Dataset Item Names and Tags**: `DatasetItem` has a new optional `name`, which Netra shows as the test case name. `evaluation.addDatasetItem` sends it in the item's metadata as `scenarioName`, and `runTestSuite` does the same for local items (items without a dataset item ID). Items fetched from a dataset are sent by ID, so their name comes from the dataset itself. A `scenarioName` already set in `metadata` wins over `name`, and the caller's `metadata` object is never changed. Items without a name are sent exactly as before. `evaluation.getDataset` now also reads each item's `name` and `tags`, so `DatasetRecord` has a `name` (`undefined` when missing) and `tags` (an empty array when missing). Backends that do not return these fields are still supported, and a name or tag that is not a string is ignored.
+
+### Changed
+
+- **`addDatasetItem` Sends Only Accepted Fields**: `evaluation.addDatasetItem` now accepts a `DatasetItem` as well as a `DatasetEntry`, so `metadata`, `tags` and `name` can be passed. It sends only `input`, `expectedOutput`, `metadata` and `tags`. Other keys, such as a `DatasetEntry`'s or fetched record's `id` and `datasetId`, are no longer sent, because the backend rejects them. A record fetched with `getDataset` can be added to another dataset as it is, keeping its name and tags.
+
 ## [1.13.0] - 2026-11-24
 
 ### Added
