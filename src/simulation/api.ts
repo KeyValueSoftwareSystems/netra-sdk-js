@@ -447,20 +447,21 @@ export class Simulation {
             try {
                 const traceId = span.getCurrentSpan()?.spanContext().traceId ?? "";
 
-                const [responseMessage, taskSessionId] = await span.withActive(
+                const taskResult = await span.withActive(
                     () => executeTask(task, message, sessionId, rawFiles, setupContext),
                 );
 
-                if (taskSessionId) {
-                    sessionId = taskSessionId;
+                if (taskResult.sessionId) {
+                    sessionId = taskResult.sessionId;
                 }
 
                 const response = await span.withActive(() =>
                     this._client.triggerConversation(
-                        responseMessage,
+                        taskResult.message,
                         turnId,
                         sessionId || "",
                         traceId,
+                        taskResult.output,
                     ),
                 );
 

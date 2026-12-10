@@ -1,7 +1,7 @@
 import axios from "axios";
 import pLimit from "p-limit";
 import { NetraLogger } from "../netraLogger";
-import { FileData, ProcessedFile } from "./models";
+import { FileData, ProcessedFile, TaskResult } from "./models";
 import { BaseTask } from "./task";
 
 type LimitFunction = ReturnType<typeof pLimit>;
@@ -200,7 +200,7 @@ export async function processFiles(
 }
 
 /**
- * Execute a task function (sync or async) and extract message and session_id.
+ * Execute a task function (sync or async) and return its TaskResult.
  *
  * When `rawFiles` is provided, the files are downloaded and base64-encoded
  * before being passed to the task's `run` method.
@@ -210,8 +210,8 @@ export async function processFiles(
  * @param sessionId - The current session identifier
  * @param rawFiles - Optional array of file metadata to download and forward
  * @param setupContext - Optional dict from beforeAll / before hooks
- * @returns A tuple of [response_message, session_id]
- * @throws Error if the task returns an unsupported type or file download fails
+ * @returns The TaskResult the task returned (message, sessionId and optional output)
+ * @throws Error if the task returns an unsupported type, an invalid `output`, or file download fails
  */
 export async function executeTask(
     task: BaseTask,
@@ -219,7 +219,7 @@ export async function executeTask(
     sessionId: string | null,
     rawFiles?: FileData[] | null,
     setupContext?: Record<string, any> | null,
-): Promise<[string, string | null]> {
+): Promise<TaskResult> {
     const processedFiles = rawFiles && rawFiles.length > 0
         ? await processFiles(rawFiles)
         : null;
@@ -234,10 +234,30 @@ export async function executeTask(
         "message" in resolvedResult &&
         "sessionId" in resolvedResult
     ) {
-        return [resolvedResult.message, resolvedResult.sessionId];
+        validateTaskOutput(resolvedResult.output);
+        return resolvedResult;
     }
 
     throw new Error(
         `Task must return TaskResult, got ${typeof resolvedResult}`,
     );
+}
+
+/**
+ * Checks `TaskResult.output`: a plain object that survives JSON serialization and has no `message`
+ * key (the reply text travels as `message`).
+ */
+export function validateTaskOutput(output: unknown): void {
+    if (output === undefined || output === null) return;
+    if (typeof output !== "object" || Array.isArray(output) || Object.getPrototypeOf(output) !== Object.prototype) {
+        throw new Error(`TaskResult.output must be a plain object, got ${Array.isArray(output) ? "array" : typeof output}`);
+    }
+    if ("message" in output) {
+        throw new Error("TaskResult.output must not contain 'message'; pass the reply text as message");
+    }
+    try {
+        JSON.stringify(output);
+    } catch (error) {
+        throw new Error(`TaskResult.output must be JSON-serializable: ${(error as Error).message}`);
+    }
 }
