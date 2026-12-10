@@ -16,6 +16,11 @@ export abstract class BaseTask {
      * @returns The task result containing:
      *            - message (string): The response message from the task.
      *            - sessionId (string): The session identifier.
+     *            - output (object, optional): Structured fields stored on the turn's
+     *              agentResponse next to message. Links under `files`
+     *              (`{ files: ["https://..."] }`) fill a multi-turn judge's built-in
+     *              `{{agent_documents}}`.
+     *              Must be a JSON-serializable plain object without a `message` key.
      */
     abstract run(
         message: string,
