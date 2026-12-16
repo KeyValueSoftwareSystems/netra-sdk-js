@@ -247,6 +247,24 @@ export async function executeTask(
  * Checks `TaskResult.output`: a plain object that survives JSON serialization and has no `message`
  * key (the reply text travels as `message`).
  */
+/**
+ * Checks `TaskResult.output.files`: absent, or an array of URL strings. Netra reads `files` only as a
+ * list of strings (the `{{agent_documents}}` variable) and refuses any other shape, so a mistake fails
+ * here, in the task, instead of in the middle of a run.
+ */
+function validateOutputFiles(files: unknown): void {
+    if (files === undefined || files === null) return;
+    const expected = 'TaskResult.output.files must be an array of file URL strings, e.g. ["https://..."]';
+    if (!Array.isArray(files)) {
+        throw new Error(`${expected}; got ${typeof files}`);
+    }
+    const bad = files.findIndex((file) => typeof file !== "string");
+    if (bad >= 0) {
+        const value: unknown = files[bad];
+        throw new Error(`${expected}; item ${bad} is ${value === null ? "null" : Array.isArray(value) ? "an array" : typeof value}`);
+    }
+}
+
 export function validateTaskOutput(output: unknown): void {
     if (output === undefined || output === null) return;
     if (typeof output !== "object" || Array.isArray(output) || Object.getPrototypeOf(output) !== Object.prototype) {
@@ -255,6 +273,7 @@ export function validateTaskOutput(output: unknown): void {
     if ("message" in output) {
         throw new Error("TaskResult.output must not contain 'message'; pass the reply text as message");
     }
+    validateOutputFiles((output as { files?: unknown }).files);
     try {
         JSON.stringify(output);
     } catch (error) {

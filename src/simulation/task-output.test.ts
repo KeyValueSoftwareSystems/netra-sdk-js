@@ -44,6 +44,24 @@ describe("validateTaskOutput", () => {
         expect(() => validateTaskOutput(new Date())).toThrow("must be a plain object");
     });
 
+    it("accepts files as an array of URL strings, or no files", () => {
+        expect(() => validateTaskOutput({ files: ["https://x/a.pdf", "https://x/b.docx"] })).not.toThrow();
+        expect(() => validateTaskOutput({ files: [] })).not.toThrow();
+        expect(() => validateTaskOutput({ other: 1 })).not.toThrow();
+    });
+
+    it.each([
+        ["https://x/a.pdf", "got string"],
+        [{ url: "https://x/a.pdf" }, "got object"],
+        [[{ url: "https://x/a.pdf" }], "item 0 is object"],
+        [["https://x/a.pdf", 3], "item 1 is number"],
+        [[null], "item 0 is null"],
+    ])("rejects files %j, saying why", (files, why) => {
+        expect(() => validateTaskOutput({ files })).toThrow(
+            `TaskResult.output.files must be an array of file URL strings, e.g. ["https://..."]; ${why}`,
+        );
+    });
+
     it("rejects values JSON cannot serialize", () => {
         const cyclic: Record<string, unknown> = {};
         cyclic.self = cyclic;
