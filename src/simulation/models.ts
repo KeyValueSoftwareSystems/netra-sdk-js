@@ -63,6 +63,16 @@ export interface ConversationResponse {
 export interface TaskResult {
   message: string;
   sessionId: string;
+  /**
+   * Optional structured fields sent with the reply. Netra stores them on the turn's
+   * `agentResponse` next to `message`. Put links to files the agent created under `files`
+   * (`{ files: ["https://..."] }`): a multi-turn LLM judge gets every one of them, across the
+   * conversation, as the built-in `{{agent_documents}}` variable, read as document text when
+   * document parsing is on. Other fields are stored too, and judges see them in the turn's reply
+   * inside `{{conversation}}`. Must be a JSON-serializable plain object without a `message` key.
+   * The simulated user only ever sees `message`.
+   */
+  output?: Record<string, unknown>;
 }
 
 /**
