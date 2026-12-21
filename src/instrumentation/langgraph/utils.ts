@@ -1,6 +1,7 @@
 import { Span } from "@opentelemetry/api";
 import type { ChainValues } from "@langchain/core/utils/types";
 import { SpanAttributes } from "../span-attributes";
+import { writePromptAttributes } from "../utils";
 
 export const NetraLanggraphAttributes = {
   spanType: "netra.span.type",
@@ -167,17 +168,12 @@ function setLlmPrompts(span: Span, prompts: string[]): void {
   const seperator = ":";
   const roleMap: Record<string, string> = { human: "user" };
 
-  prompts.forEach((prompt, index) => {
+  const messages = prompts.map((prompt) => {
     const [role, ...rest] = prompt.split(seperator);
-    const content = rest.join(seperator);
-
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.role`,
-      roleMap[role.toLowerCase()] ?? role,
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.content`,
-      content,
-    );
+    return {
+      role: roleMap[role.toLowerCase()] ?? role,
+      content: rest.join(seperator),
+    };
   });
+  writePromptAttributes(span, messages);
 }

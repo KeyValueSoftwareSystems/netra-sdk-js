@@ -5,7 +5,7 @@ import {
   GEN_AI_AGENT_NAME,
   GEN_AI_RESPONSE_ID,
   GEN_AI_TOOL_NAME,
-  MAX_INDEXED_MESSAGES,
+  MAX_MESSAGES,
   NETRA_AGENT_HANDOFFS,
   NETRA_AGENT_NAME,
   NETRA_AGENT_OUTPUT_TYPE,
@@ -21,7 +21,13 @@ import {
 } from "./constants";
 import { NetraLogger } from "../../netraLogger";
 import { safeStringify } from "../../utils/serialization";
-import { setCacheWriteTtlAttributes } from "../utils";
+import { toolCallEntries, toolCallEntry, toolResultEntry } from "../message-builder";
+import {
+  setCacheWriteTtlAttributes,
+  TracedMessage,
+  writeCompletionAttributes,
+  writePromptAttributes,
+} from "../utils";
 import { AgentSpan, SpanData } from "./types";
 import { extractContentString, extractInstructions } from "./utils";
 
@@ -85,7 +91,7 @@ function setAgentAttributes(span: OTelSpan, data: SpanData): void {
  * It deliberately leaves other array shapes untouched — notably the AI SDK
  * (aisdk/Claude) output, which is a multi-element array of output items
  * (`[{type:"message"...}, {type:"function_call"...}]`). That shape is handled
- * downstream by `setIndexedCompletionAttributes`.
+ * downstream by `buildAgentOutputMessages`.
  */
 function unwrapGenerationOutput(output: unknown): unknown {
   const isSingleWrappedResponse =
@@ -148,10 +154,10 @@ function setGenerationAttributes(span: OTelSpan, data: SpanData, systemName: str
   }
 
   if (data.input !== undefined) {
-    setIndexedPromptAttributes(span, data.input);
+    writePromptAttributes(span, buildAgentInputMessages(data.input));
   }
   if (effectiveOutput !== undefined) {
-    setIndexedCompletionAttributes(span, effectiveOutput);
+    writeCompletionAttributes(span, buildAgentOutputMessages(effectiveOutput));
   }
 }
 
@@ -171,22 +177,18 @@ function setResponseAttributes(span: OTelSpan, agentSpan: AgentSpan, systemName:
     );
   }
 
-  let promptStartIndex = 0;
-
   const instructions = extractInstructions(data._response);
-  if (instructions) {
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.0.role`, "system");
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.0.content`, instructions);
-    promptStartIndex = 1;
-  }
-
+  const promptMessages: TracedMessage[] = instructions
+    ? [{ role: "system", content: instructions }]
+    : [];
   if (data._input !== undefined) {
-    setIndexedPromptAttributes(span, data._input, promptStartIndex);
+    promptMessages.push(...buildAgentInputMessages(data._input));
   }
+  writePromptAttributes(span, promptMessages);
 
   if (data._response) {
     setResponseObjectAttributes(span, data._response);
-    setIndexedCompletionAttributes(span, data._response);
+    writeCompletionAttributes(span, buildAgentOutputMessages(data._response));
   }
 
   const resp = data._response as Record<string, unknown> | undefined;
@@ -203,12 +205,10 @@ function setFunctionAttributes(span: OTelSpan, data: SpanData): void {
     span.setAttribute(NETRA_MCP_DATA, data.mcp_data);
   }
   if (data.input !== undefined) {
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.0.role`, "tool");
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.0.content`, safeStringify(data.input));
+    writePromptAttributes(span, [{ role: "tool", content: safeStringify(data.input) }]);
   }
   if (data.output !== undefined) {
-    span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.0.role`, "tool");
-    span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.0.content`, safeStringify(data.output));
+    writeCompletionAttributes(span, [{ role: "tool", content: safeStringify(data.output) }]);
   }
 }
 
@@ -384,57 +384,44 @@ function setResponseObjectUsageAttributes(
   }
 }
 
-function setIndexedPromptAttributes(span: OTelSpan, input: unknown, startIndex = 0): void {
-  if (!input) return;
+/** Text of a function call output: its `text` when it has one. */
+function toolOutputText(output: unknown): string {
+  return output && typeof output === "object" && (output as Record<string, unknown>).text
+    ? String((output as Record<string, unknown>).text)
+    : String(output ?? "");
+}
 
-  if (typeof input === "string") {
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${startIndex}.role`, "user");
-    span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${startIndex}.content`, input);
-    return;
-  }
+function buildAgentInputMessages(input: unknown): TracedMessage[] {
+  if (!input) return [];
+  if (typeof input === "string") return [{ role: "user", content: input }];
+  if (!Array.isArray(input)) return [];
 
-  if (!Array.isArray(input)) return;
-
-  let index = startIndex;
+  const messages: TracedMessage[] = [];
   for (const message of input) {
-    if (index - startIndex >= MAX_INDEXED_MESSAGES) break;
+    if (messages.length >= MAX_MESSAGES) break;
     if (!message || typeof message !== "object") continue;
-    const msg = message as Record<string, unknown>;
-    const msgType = msg.type as string | undefined;
+    const msg = message as Record<string, any>;
 
-    if (msgType === "function_call") {
-      span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${index}.role`, "assistant");
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${index}.content`,
-        safeStringify({ name: msg.name, arguments: msg.arguments }),
-      );
-    } else if (msgType === "function_call_output" || msgType === "function_call_result") {
-      span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${index}.role`, "tool");
-      const output = msg.output;
-      const outputText = output && typeof output === "object" && (output as Record<string, unknown>).text
-        ? String((output as Record<string, unknown>).text)
-        : String(output ?? "");
-      span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${index}.content`, outputText);
+    if (msg.type === "function_call") {
+      messages.push(toolCallEntry(msg.name ?? "", msg.arguments ?? "", msg.call_id));
+    } else if (msg.type === "function_call_output" || msg.type === "function_call_result") {
+      messages.push(toolResultEntry(toolOutputText(msg.output), msg.call_id));
     } else {
       const role = (msg.role as string) || "user";
       const content = extractContentString(msg.content);
-      span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${index}.role`, role);
-      span.setAttribute(`${SpanAttributes.LLM_PROMPTS}.${index}.content`, content);
+      if (content) {
+        messages.push(role === "tool" ? toolResultEntry(content, msg.tool_call_id) : { role, content });
+      }
+      messages.push(...toolCallEntries(msg.tool_calls));
     }
-    index++;
   }
+  return messages.slice(0, MAX_MESSAGES);
 }
 
-function setIndexedCompletionAttributes(span: OTelSpan, responseData: unknown): void {
-  if (!responseData) return;
-
-  if (typeof responseData === "string") {
-    span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.0.role`, "assistant");
-    span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.0.content`, responseData);
-    return;
-  }
-
-  if (typeof responseData !== "object") return;
+function buildAgentOutputMessages(responseData: unknown): TracedMessage[] {
+  if (!responseData) return [];
+  if (typeof responseData === "string") return [{ role: "assistant", content: responseData }];
+  if (typeof responseData !== "object") return [];
 
   // AI SDK (aisdk/Claude) generation spans set spanData.output to a bare array
   // of output items ([{type:'message',...}, {type:'function_call',...}]) rather
@@ -444,79 +431,48 @@ function setIndexedCompletionAttributes(span: OTelSpan, responseData: unknown): 
     ? { output: responseData }
     : (responseData as Record<string, unknown>);
 
+  const messages: TracedMessage[] = [];
   if (Array.isArray(resp.output)) {
-    let index = 0;
     for (const item of resp.output) {
-      if (index >= MAX_INDEXED_MESSAGES) break;
+      if (messages.length >= MAX_MESSAGES) break;
       if (!item || typeof item !== "object") continue;
-      const element = item as Record<string, unknown>;
+      const element = item as Record<string, any>;
 
       if (element.type === "message" && Array.isArray(element.content)) {
         for (const contentItem of element.content as Array<Record<string, unknown>>) {
-          if (index >= MAX_INDEXED_MESSAGES) break;
           if (contentItem.type === "output_text" && contentItem.text) {
-            span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.role`, "assistant");
-            span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.content`, String(contentItem.text));
-            index++;
+            messages.push({ role: "assistant", content: String(contentItem.text) });
           }
         }
       } else if (element.type === "function_call") {
-        span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.role`, "assistant");
-        span.setAttribute(
-          `${SpanAttributes.LLM_COMPLETIONS}.${index}.content`,
-          safeStringify({ name: element.name, arguments: element.arguments }),
+        messages.push(
+          toolCallEntry(element.name, element.arguments, element.call_id || element.id),
         );
-        const toolCallId = element.call_id || element.id;
-        if (toolCallId) {
-          span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.tool_call_id`, String(toolCallId));
-        }
-        index++;
       }
     }
-    return;
-  }
-
-  if (Array.isArray(resp.choices)) {
-    let index = 0;
+  } else if (Array.isArray(resp.choices)) {
     for (const choice of resp.choices) {
-      if (index >= MAX_INDEXED_MESSAGES) break;
+      if (messages.length >= MAX_MESSAGES) break;
       if (!choice || typeof choice !== "object") continue;
       const c = choice as Record<string, unknown>;
       const message = (c.message || c.delta) as Record<string, unknown> | undefined;
-      const choiceStartIndex = index;
+      if (!message) continue;
 
-      if (message) {
-        span.setAttribute(
-          `${SpanAttributes.LLM_COMPLETIONS}.${index}.role`,
-          String(message.role ?? "assistant"),
-        );
-        span.setAttribute(
-          `${SpanAttributes.LLM_COMPLETIONS}.${index}.content`,
-          String(message.content ?? ""),
-        );
-        index++;
-
-        const toolCalls = message.tool_calls as Array<Record<string, unknown>> | undefined;
-        if (Array.isArray(toolCalls)) {
-          for (const tc of toolCalls) {
-            if (index >= MAX_INDEXED_MESSAGES) break;
-            const func = (tc.function || {}) as Record<string, unknown>;
-            span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.role`, "assistant");
-            span.setAttribute(
-              `${SpanAttributes.LLM_COMPLETIONS}.${index}.content`,
-              safeStringify({ name: func.name ?? "", arguments: func.arguments ?? "" }),
-            );
-            if (tc.id) {
-              span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${index}.tool_call_id`, String(tc.id));
-            }
-            index++;
-          }
-        }
+      const choiceMessages: TracedMessage[] = [];
+      if (message.content) {
+        choiceMessages.push({
+          role: String(message.role ?? "assistant"),
+          content: String(message.content),
+        });
       }
+      choiceMessages.push(...toolCallEntries(message.tool_calls));
 
-      if (c.finish_reason) {
-        span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${choiceStartIndex}.finish_reason`, String(c.finish_reason));
+      // finish_reason belongs to the choice; record it on the choice's last entry.
+      if (choiceMessages.length > 0 && c.finish_reason) {
+        choiceMessages[choiceMessages.length - 1].finish_reason = String(c.finish_reason);
       }
+      messages.push(...choiceMessages);
     }
   }
+  return messages.slice(0, MAX_MESSAGES);
 }

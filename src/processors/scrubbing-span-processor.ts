@@ -163,14 +163,18 @@ export class ScrubbingSpanProcessor implements SpanProcessor {
     const original: SetAttributeFn = span.setAttribute.bind(span);
 
     const patched = (key: string, value: AttributeValue): Span => {
+      let scrubbed: AttributeValue;
       try {
-        return original(key, scrubValue(key, value));
+        scrubbed = scrubValue(key, value);
+      } catch (e) {
+        // Fail closed: a value that can't be scrubbed is never recorded as it was.
+        NetraLogger.debug(`ScrubbingSpanProcessor: error scrubbing key=${key}`, e);
+        scrubbed = SCRUB_REPLACEMENT;
+      }
+      try {
+        return original(key, scrubbed);
       } catch {
-        try {
-          return original(key, value);
-        } catch {
-          return span;
-        }
+        return span;
       }
     };
 

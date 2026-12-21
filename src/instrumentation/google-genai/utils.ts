@@ -14,6 +14,7 @@
 import { Span } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
 import { safeStringify } from "../../utils/serialization";
+import { toolCallEntry } from "../message-builder";
 import { SpanAttributes } from "../span-attributes";
 import {
   TracedMessage,
@@ -397,12 +398,7 @@ function buildGoogleOutputMessages(
     | undefined;
   if (Array.isArray(functionCalls)) {
     for (const fc of functionCalls) {
-      messages.push({
-        role: "tool",
-        content: safeStringify(
-          { name: fc.name, arguments: fc.args },
-        ),
-      });
+      messages.push(toolCallEntry(fc.name, fc.args, fc.id));
     }
   }
 
@@ -423,12 +419,7 @@ function buildGoogleOutputMessages(
           }
           if (part.functionCall && isDict(part.functionCall)) {
             const fc = part.functionCall as Record<string, unknown>;
-            messages.push({
-              role: "tool",
-              content: safeStringify(
-                { name: fc.name, arguments: fc.args },
-              ),
-            });
+            messages.push(toolCallEntry(fc.name, fc.args, fc.id));
           }
         }
       }

@@ -4,9 +4,17 @@
  */
 
 import { Span, context, type Context as OTelContext } from "@opentelemetry/api";
-import { NetraLogger } from "../netraLogger";
 import { safeStringify } from "../utils/serialization";
+import {
+  buildMessages,
+  toolCallEntries,
+  toolCallEntry,
+  toolResultEntry,
+  type TracedMessage,
+} from "./message-builder";
 import { SpanAttributes } from "./span-attributes";
+
+export type { TracedMessage };
 
 /**
  * Controls where native traces are sent.
@@ -97,16 +105,6 @@ export function modelAsDict(obj: unknown): Record<string, unknown> {
   }
 }
 
-/**
- * A normalized input or output message used for span attribute recording.
- * Providers can build TracedMessage[] using their own extraction logic and
- * pass it directly to writePromptAttributes / writeCompletionAttributes.
- */
-export interface TracedMessage {
-  role: string;
-  content: string;
-}
-
 export function isTraceContentEnabled(): boolean {
   const raw =
     process.env.TRACELOOP_TRACE_CONTENT ??
@@ -178,41 +176,8 @@ export function buildInputMessages(
     const rawMessages = kwargs.messages;
     if (!Array.isArray(rawMessages)) return messages;
     for (const msg of rawMessages) {
-      if (!isDict(msg) || !hasContent(msg.role) || !hasContent(msg.content)) {
-        continue;
-      }
-
-      if (msg.role !== "user" || !Array.isArray(msg.content)) {
-        messages.push({
-          role: msg.role,
-          content: safeStringify(msg.content),
-        });
-        continue;
-      }
-
-      const isToolResult = (b: unknown): b is Record<string, unknown> =>
-        isDict(b) && b.type === "tool_result";
-
-      const userBlocks = msg.content.filter((b) => !isToolResult(b));
-
-      if (userBlocks.length) {
-        messages.push({
-          role: "user",
-          content: safeStringify(userBlocks),
-        });
-      }
-
-      for (const block of msg.content) {
-        if (!isToolResult(block)) continue;
-
-        messages.push({
-          role: "tool",
-          content: safeStringify({
-            tool_use_id: block.tool_use_id,
-            content: block.content,
-            is_error: block.is_error ?? false,
-          }),
-        });
+      if (isDict(msg) && hasContent(msg.role)) {
+        messages.push(...chatMessageEntries(msg));
       }
     }
   } else if (requestType === "response") {
@@ -225,7 +190,15 @@ export function buildInputMessages(
     } else if (Array.isArray(input)) {
       for (const msg of input) {
         if (!isDict(msg)) continue;
-        if (hasContent(msg.role) && hasContent(msg.content)) {
+        if (msg.type === "function_call") {
+          if (hasContent(msg.name) || hasContent(msg.arguments)) {
+            messages.push(toolCallEntry(msg.name ?? "", msg.arguments ?? "", msg.call_id));
+          }
+        } else if (msg.type === "function_call_output") {
+          if (hasContent(msg.output)) {
+            messages.push(toolResultEntry(msg.output, msg.call_id));
+          }
+        } else if (hasContent(msg.role) && hasContent(msg.content)) {
           messages.push({
             role: msg.role,
             content: safeStringify(msg.content),
@@ -251,6 +224,50 @@ export function buildInputMessages(
   return messages;
 }
 
+const TOOL_BLOCK_TYPES = new Set(["tool_use", "tool_result"]);
+
+function isToolBlock(block: unknown): block is Record<string, any> {
+  return isDict(block) && TOOL_BLOCK_TYPES.has(block.type);
+}
+
+/** A message's content entry; a `tool` message is recorded as a tool result. */
+function contentEntry(role: string, content: unknown, toolCallId: unknown): TracedMessage {
+  return role === "tool"
+    ? toolResultEntry(content, toolCallId)
+    : { role, content: safeStringify(content) };
+}
+
+/**
+ * Entries for one chat message: its content, then one entry per tool call.
+ * Anthropic `tool_use` / `tool_result` content blocks and OpenAI-style
+ * `tool_calls` become tool call and tool result entries of their own.
+ */
+function chatMessageEntries(msg: Record<string, any>): TracedMessage[] {
+  const role = String(msg.role);
+  const toolCallId = msg.tool_call_id ?? msg.toolCallId;
+  const entries: TracedMessage[] = [];
+
+  if (Array.isArray(msg.content)) {
+    const contentBlocks = msg.content.filter((block) => !isToolBlock(block));
+    if (contentBlocks.length > 0) {
+      entries.push(contentEntry(role, contentBlocks, toolCallId));
+    }
+    for (const block of msg.content) {
+      if (!isToolBlock(block)) continue;
+      entries.push(
+        block.type === "tool_use"
+          ? toolCallEntry(block.name, block.input, block.id)
+          : toolResultEntry(block.content ?? "", block.tool_use_id),
+      );
+    }
+  } else if (hasContent(msg.content)) {
+    entries.push(contentEntry(role, msg.content, toolCallId));
+  }
+
+  entries.push(...toolCallEntries(msg.tool_calls ?? msg.toolCalls));
+  return entries;
+}
+
 /**
  * Extracts output messages for OpenAI-compatible response shapes:
  *   - choices[].message (Chat Completions API) — with optional tool_calls
@@ -272,22 +289,18 @@ export function buildOutputMessages(
       const msg = choice.message ?? choice.delta;
       if (!msg) continue;
 
-      if (hasContent(msg.role) && hasContent(msg.content)) {
-        messages.push({ role: msg.role, content: String(msg.content) });
+      const choiceMessages: TracedMessage[] = [];
+      if (hasContent(msg.content)) {
+        choiceMessages.push({ role: msg.role || "assistant", content: String(msg.content) });
       }
+      choiceMessages.push(...toolCallEntries(msg.tool_calls ?? msg.toolCalls));
 
-      if (Array.isArray(msg.tool_calls)) {
-        for (const tc of msg.tool_calls as Array<Record<string, unknown>>) {
-          const fn = tc.function as Record<string, unknown> | undefined;
-          messages.push({
-            role: "tool",
-            content: JSON.stringify({
-              name: fn?.name ?? "",
-              arguments: fn?.arguments ?? "",
-            }),
-          });
-        }
+      // finish_reason belongs to the choice; record it on the choice's last entry.
+      const finishReason = choice.finish_reason ?? choice.finishReason;
+      if (choiceMessages.length > 0 && finishReason) {
+        choiceMessages[choiceMessages.length - 1].finish_reason = String(finishReason);
       }
+      messages.push(...choiceMessages);
     }
     return messages;
   }
@@ -309,25 +322,20 @@ export function buildOutputMessages(
     }
 
     if (hasOutputArray) {
-      for (const element of response.output as Array<Record<string, unknown>>) {
+      for (const element of response.output as Array<Record<string, any>>) {
+        if (element.type === "function_call") {
+          messages.push(toolCallEntry(element.name ?? "", element.arguments ?? "", element.call_id));
+          continue;
+        }
         if (!Array.isArray(element.content)) continue;
-        for (const chunk of element.content as Array<Record<string, unknown>>) {
+        for (const chunk of element.content as Array<Record<string, any>>) {
           // Only include text from output[] when output_text has not already covered it
           if (!hasOutputText && hasContent(chunk.text)) {
             messages.push({ role: "assistant", content: String(chunk.text) });
           }
           // Always capture tool_use blocks — output_text never contains these
-          if (
-            (chunk as any).type === "tool_use" &&
-            (chunk as any).name
-          ) {
-            messages.push({
-              role: "tool",
-              content: JSON.stringify({
-                name: (chunk as any).name,
-                input: (chunk as any).input,
-              }),
-            });
+          if (chunk.type === "tool_use" && chunk.name) {
+            messages.push(toolCallEntry(chunk.name, chunk.input, chunk.id));
           }
         }
       }
@@ -342,10 +350,7 @@ export function buildOutputMessages(
       if (block.type === "text" && hasContent(block.text)) {
         messages.push({ role: "assistant", content: String(block.text) });
       } else if (block.type === "tool_use" && block.name) {
-        messages.push({
-          role: "tool",
-          content: JSON.stringify({ id: block.id, name: block.name, input: block.input }),
-        });
+        messages.push(toolCallEntry(block.name, block.input, block.id));
       }
     }
   }
@@ -353,84 +358,22 @@ export function buildOutputMessages(
   return messages;
 }
 
-/**
- * Writes a TracedMessage[] in two formats:
- *   1. gen_ai.prompt.{i}.role / gen_ai.prompt.{i}.content  (OTel GenAI conventions)
- *   2. "input" JSON blob (Netra dashboard attribute)
- */
+/** Records `messages` as the span's `input` list. */
 export function writePromptAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
   if (messages.length === 0) return;
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${i}.role`,
-      msg.role,
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${i}.content`,
-      msg.content,
-    );
-  }
-
-  span.setAttribute("input", JSON.stringify(messages));
+  span.setAttribute("input", buildMessages(messages));
 }
 
-/**
- * Writes a TracedMessage[] in two formats:
- *   1. gen_ai.completion.{i}.role / gen_ai.completion.{i}.content  (OTel GenAI conventions)
- *   2. "output" JSON blob (Netra dashboard attribute)
- *
- * Tool-call blocks in the messages are also written to gen_ai.response.tool_calls.*.
- */
+/** Records `messages` as the span's `output` list. */
 export function writeCompletionAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
   if (messages.length === 0) return;
-
-  let completionIdx = 0;
-
-  for (const msg of messages) {
-    if (msg.role === "tool") {
-      // Tool entries are emitted as tool_call attributes, not completion entries
-      try {
-        const parsed = JSON.parse(msg.content) as Record<string, unknown>;
-        const toolData = {
-          name: parsed.name,
-          id: parsed.id,
-          input: parsed.input,
-          arguments: parsed.arguments,
-        };
-        span.setAttribute(
-          `gen_ai.response.completion.${completionIdx}.role`,
-          "tool",
-        );
-        span.setAttribute(
-          `gen_ai.response.completion.${completionIdx}.content`,
-          JSON.stringify(toolData),
-        );
-        completionIdx++;
-      } catch (error) {
-        NetraLogger.error("Error parsing tool content:", error);
-      }
-    } else {
-      span.setAttribute(
-        `${SpanAttributes.LLM_COMPLETIONS}.${completionIdx}.role`,
-        msg.role,
-      );
-      span.setAttribute(
-        `${SpanAttributes.LLM_COMPLETIONS}.${completionIdx}.content`,
-        msg.content,
-      );
-      completionIdx++;
-    }
-  }
-
-  span.setAttribute("output", JSON.stringify(messages));
+  span.setAttribute("output", buildMessages(messages));
 }
 
 // Request Attributes
@@ -466,7 +409,6 @@ export function setRequestAttributes(
     );
   }
 
-  // Content tracing — extract once, write in bothformats
   if (isTraceContentEnabled()) {
     const messages = buildInputMessages(kwargs, requestType);
     writePromptAttributes(span, messages);
@@ -508,7 +450,6 @@ export function setResponseAttributes(
   // Embeddingmetadata
   setEmbeddingResponseMeta(span, response);
 
-  // Content tracing — extract once, write in bothformats
   if (isTraceContentEnabled()) {
     const messages = buildOutputMessages(response);
     writeCompletionAttributes(span, messages);
