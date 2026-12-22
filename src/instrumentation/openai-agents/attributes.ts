@@ -384,6 +384,14 @@ function setResponseObjectUsageAttributes(
   }
 }
 
+/**
+ * Call id of a function call or result item. Agents SDK protocol items name it
+ * `callId`; raw OpenAI Responses items name it `call_id`.
+ */
+function itemCallId(item: Record<string, any>): unknown {
+  return item.call_id ?? item.callId;
+}
+
 /** Text of a function call output: its `text` when it has one. */
 function toolOutputText(output: unknown): string {
   return output && typeof output === "object" && (output as Record<string, unknown>).text
@@ -403,9 +411,9 @@ function buildAgentInputMessages(input: unknown): TracedMessage[] {
     const msg = message as Record<string, any>;
 
     if (msg.type === "function_call") {
-      messages.push(toolCallEntry(msg.name ?? "", msg.arguments ?? "", msg.call_id));
+      messages.push(toolCallEntry(msg.name ?? "", msg.arguments ?? "", itemCallId(msg)));
     } else if (msg.type === "function_call_output" || msg.type === "function_call_result") {
-      messages.push(toolResultEntry(toolOutputText(msg.output), msg.call_id));
+      messages.push(toolResultEntry(toolOutputText(msg.output), itemCallId(msg)));
     } else {
       const role = (msg.role as string) || "user";
       const content = extractContentString(msg.content);
@@ -446,7 +454,7 @@ function buildAgentOutputMessages(responseData: unknown): TracedMessage[] {
         }
       } else if (element.type === "function_call") {
         messages.push(
-          toolCallEntry(element.name, element.arguments, element.call_id || element.id),
+          toolCallEntry(element.name, element.arguments, itemCallId(element) || element.id),
         );
       }
     }

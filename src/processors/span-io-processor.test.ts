@@ -3,7 +3,7 @@
  * third-party instrumentations are folded into the `input` / `output` lists and
  * never written to the span.
  */
-import { Attributes } from "@opentelemetry/api";
+import { Attributes, ROOT_CONTEXT, Span } from "@opentelemetry/api";
 import {
   BasicTracerProvider,
   InMemorySpanExporter,
@@ -161,6 +161,37 @@ describe("SpanIOProcessor indexed gen_ai keys", () => {
     ]);
 
     expect(messages(span, "input")).toEqual([{ role: "user", content: "Hi" }]);
+  });
+
+  it("releases the folded messages when the span ends, so a second end() writes nothing", () => {
+    const writes: string[] = [];
+    let ends = 0;
+    const span = {
+      attributes: {} as Record<string, unknown>,
+      setAttribute(key: string, value: unknown) {
+        writes.push(key);
+        this.attributes[key] = value;
+        return this;
+      },
+      end() {
+        ends++;
+      },
+    };
+    new SpanIOProcessor().onStart(span as unknown as Span, ROOT_CONTEXT);
+    span.setAttribute("gen_ai.prompt.0.role", "user");
+    span.setAttribute("gen_ai.prompt.0.content", "Hi");
+    span.setAttribute("gen_ai.completion.0.role", "assistant");
+    span.setAttribute("gen_ai.completion.0.content", "Hello!");
+
+    writes.length = 0;
+    span.end();
+    expect(writes).toEqual(["input", "output"]);
+    expect(JSON.parse(span.attributes.input as string)).toEqual([{ role: "user", content: "Hi" }]);
+
+    writes.length = 0;
+    span.end();
+    expect(writes).toEqual([]);
+    expect(ends).toBe(2);
   });
 });
 

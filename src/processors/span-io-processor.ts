@@ -314,6 +314,10 @@ export class SpanIOProcessor implements SpanProcessor {
         writeFoldedMessages();
       } catch (e) {
         NetraLogger.debug("SpanIOProcessor: error writing folded messages", e);
+      } finally {
+        // Release the uncut messages; the span may wait a while to be exported.
+        prompts.clear();
+        completions.clear();
       }
       originalEnd(endTime);
     };

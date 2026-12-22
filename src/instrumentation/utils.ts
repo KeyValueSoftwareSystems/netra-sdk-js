@@ -358,21 +358,21 @@ export function buildOutputMessages(
   return messages;
 }
 
-/** Records `messages` as the span's `input` list. */
+/** Records `messages` as the span's `input` list, unless content tracing is off. */
 export function writePromptAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
-  if (messages.length === 0) return;
+  if (messages.length === 0 || !isTraceContentEnabled()) return;
   span.setAttribute("input", buildMessages(messages));
 }
 
-/** Records `messages` as the span's `output` list. */
+/** Records `messages` as the span's `output` list, unless content tracing is off. */
 export function writeCompletionAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
-  if (messages.length === 0) return;
+  if (messages.length === 0 || !isTraceContentEnabled()) return;
   span.setAttribute("output", buildMessages(messages));
 }
 
