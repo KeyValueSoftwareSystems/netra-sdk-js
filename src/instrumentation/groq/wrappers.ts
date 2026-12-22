@@ -1,5 +1,6 @@
 import { Tracer, Span, SpanKind, SpanStatusCode, context } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
+import { mergeToolCallDeltas } from "../message-builder";
 import { setRequestAttributes, setResponseAttributes } from "./utils";
 import {
   defineHidden,
@@ -216,11 +217,14 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
         this.ensureChoice(index);
 
         const delta = choice.delta || {};
-        if (delta?.content) {
+        if (delta?.content || delta?.tool_calls) {
           if (!choices[index].message) {
             choices[index].message = { role: "assistant", content: "" };
           }
-          choices[index].message.content += String(delta.content);
+          if (delta.content) {
+            choices[index].message.content += String(delta.content);
+          }
+          mergeToolCallDeltas(choices[index].message, delta.tool_calls);
         }
 
         if (choice.finish_reason) {
@@ -301,14 +305,16 @@ class AsyncStreamCollector {
         const index = Number(choice.index || 0);
         this.ensureChoice(index);
         const delta = (choice.delta || {}) as Record<string, unknown>;
-        if (typeof delta === "object" && delta.content) {
-          const contentPiece = String(delta.content || "");
+        if (typeof delta === "object" && (delta.content || delta.tool_calls)) {
           const choiceEntry = choices[index];
           if (!choiceEntry.message) {
             choiceEntry.message = { role: "assistant", content: "" };
           }
           const message = choiceEntry.message as Record<string, unknown>;
-          message.content = String(message.content || "") + contentPiece;
+          if (delta.content) {
+            message.content = String(message.content || "") + String(delta.content);
+          }
+          mergeToolCallDeltas(message, delta.tool_calls);
         }
 
         if (choice.finish_reason) {

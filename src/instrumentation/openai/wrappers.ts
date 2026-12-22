@@ -18,6 +18,7 @@ import {
   wrapPromise,
   wrapResponse,
 } from "../../utils/response-handler";
+import { mergeToolCallDeltas } from "../message-builder";
 import { setRequestAttributes, setResponseAttributes } from "./utils";
 import { OpenAIRequestType, StreamResponse, WrapperFn } from "./types";
 
@@ -104,13 +105,16 @@ abstract class BaseStreamHandler {
         const index = Number(choice.index ?? 0);
         this.ensureChoice(index);
         const delta = (choice.delta ?? {}) as Record<string, unknown>;
-        if (delta.content) {
+        if (delta.content || delta.tool_calls) {
           const entry = this.completeResponse.choices[index];
           if (!entry.message) {
             entry.message = { role: "assistant", content: "" };
           }
           const msg = entry.message as Record<string, unknown>;
-          msg.content = String(msg.content ?? "") + String(delta.content);
+          if (delta.content) {
+            msg.content = String(msg.content ?? "") + String(delta.content);
+          }
+          mergeToolCallDeltas(msg, delta.tool_calls);
         }
         if (choice.finish_reason) {
           this.completeResponse.choices[index].finish_reason =

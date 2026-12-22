@@ -60,6 +60,46 @@ export function toolCallEntries(toolCalls: unknown): TracedMessage[] {
   return entries;
 }
 
+interface StreamedToolCall {
+  id: string;
+  type: string;
+  function: { name: string; arguments: string };
+}
+
+// The call each fragment index currently adds to, per `tool_calls` list being merged.
+const openToolCalls = new WeakMap<object, Map<number, StreamedToolCall>>();
+
+/**
+ * Merge streamed OpenAI-style tool-call fragments into `message.tool_calls`, by fragment `index`:
+ * the call id comes from the fragment that carries it, and the function name and arguments are
+ * joined across fragments. A fragment with a new id starts a new call, since providers that
+ * stream whole calls (Mistral) may repeat an index. Python parity: `merge_tool_call_deltas`.
+ */
+export function mergeToolCallDeltas(message: Record<string, unknown>, deltas: unknown): void {
+  if (!Array.isArray(deltas)) return;
+  if (!Array.isArray(message.tool_calls)) message.tool_calls = [];
+  const calls = message.tool_calls as StreamedToolCall[];
+  let open = openToolCalls.get(calls);
+  if (!open) openToolCalls.set(calls, (open = new Map()));
+  for (const delta of deltas) {
+    if (!delta || typeof delta !== "object") continue;
+    const index = Number(delta.index ?? 0);
+    let call = open.get(index);
+    if (!call || (delta.id && call.id && delta.id !== call.id)) {
+      call = { id: "", type: "function", function: { name: "", arguments: "" } };
+      calls.push(call);
+      open.set(index, call);
+    }
+    if (delta.id) call.id = String(delta.id);
+    const fn = delta.function;
+    if (fn && typeof fn === "object") {
+      call.function.name += fn.name ?? "";
+      const args = fn.arguments;
+      call.function.arguments += typeof args === "string" ? args : args == null ? "" : toJson(args);
+    }
+  }
+}
+
 function withCallId(entry: TracedMessage, callId: unknown): TracedMessage {
   if (callId) entry.tool_call_id = String(callId);
   return entry;

@@ -5,7 +5,7 @@
  */
 import { SpanStatusCode } from "@opentelemetry/api";
 import Groq from "groq-sdk";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   captureUnhandledRejections,
@@ -49,6 +49,40 @@ const CHUNKS = [
   { data: chunk({ content: "lo" }) },
   { data: chunk({}, "stop") },
   { data: "[DONE]" },
+];
+
+/** A streamed reply that only calls tools: call 1's arguments arrive in two fragments, around call 2. */
+const TOOL_CALL_CHUNKS = [
+  {
+    data: chunk({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "get_weather", arguments: "" } }],
+    }),
+  },
+  { data: chunk({ tool_calls: [{ index: 0, function: { arguments: '{"city":' } }] }) },
+  {
+    data: chunk({
+      tool_calls: [{ index: 1, id: "call_2", type: "function", function: { name: "get_time", arguments: "{}" } }],
+    }),
+  },
+  { data: chunk({ tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] }) },
+  { data: chunk({}, "tool_calls") },
+  { data: "[DONE]" },
+];
+
+const TOOL_CALL_OUTPUT = [
+  {
+    role: "assistant",
+    content: JSON.stringify({ name: "get_weather", arguments: '{"city":"Paris"}' }),
+    tool_call_id: "call_1",
+  },
+  {
+    role: "assistant",
+    content: JSON.stringify({ name: "get_time", arguments: "{}" }),
+    tool_call_id: "call_2",
+    finish_reason: "tool_calls",
+  },
 ];
 
 async function collect(iterable: AsyncIterable<any>): Promise<any[]> {
@@ -114,6 +148,20 @@ describe("Groq instrumentation", () => {
     expect(chunks.map((c) => c.choices[0].delta.content ?? "").join("")).toBe("Hello");
     const spans = tracing.spans("groq.chat");
     expect(spans[spans.length - 1].status.code).toBe(SpanStatusCode.OK);
+  });
+
+  it("records streamed tool calls, joining each call's fragments", async () => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "true");
+    server.handle((_req, res) => sendSSE(res, TOOL_CALL_CHUNKS));
+
+    try {
+      await collect(await client.chat.completions.create({ ...PARAMS, stream: true }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const spans = tracing.spans("groq.chat");
+    expect(JSON.parse(spans[spans.length - 1].attributes["output"] as string)).toEqual(TOOL_CALL_OUTPUT);
   });
 
   it("toReadableStream() works and still ends the span", async () => {

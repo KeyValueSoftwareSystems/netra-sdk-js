@@ -5,7 +5,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Config } from "../config";
-import { buildMessages, toolCallEntries, toolCallEntry, toolResultEntry } from "./message-builder";
+import {
+  buildMessages,
+  mergeToolCallDeltas,
+  toolCallEntries,
+  toolCallEntry,
+  toolResultEntry,
+} from "./message-builder";
 
 function setAttributeMaxSize(size: number): void {
   vi.spyOn(Config, "SPAN_ATTRIBUTE_MAX_SIZE", "get").mockReturnValue(size);
@@ -40,6 +46,40 @@ describe("tool entries", () => {
       { id: "call_3", function: { name: "b", arguments: "{}" } },
     ]);
     expect(entries.map((entry) => entry.tool_call_id)).toEqual(["call_1", "call_3"]);
+  });
+});
+
+describe("mergeToolCallDeltas", () => {
+  it("joins fragments of a call by index, taking the id from the fragment that carries it", () => {
+    const message: Record<string, unknown> = {};
+    mergeToolCallDeltas(message, [{ index: 0, id: "c1", function: { name: "get_", arguments: "" } }]);
+    mergeToolCallDeltas(message, [{ index: 0, function: { name: "weather", arguments: '{"city":' } }]);
+    mergeToolCallDeltas(message, [{ index: 0, function: { arguments: '"Paris"}' } }]);
+
+    expect(message.tool_calls).toEqual([
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: '{"city":"Paris"}' } },
+    ]);
+  });
+
+  it("keeps whole calls that repeat an index apart, encoding object arguments as JSON", () => {
+    const message: Record<string, unknown> = {};
+    mergeToolCallDeltas(message, [
+      { index: 0, id: "a", function: { name: "f", arguments: { x: 1 } } },
+      { index: 0, id: "b", function: { name: "g", arguments: "{}" } },
+    ]);
+
+    expect(toolCallEntries(message.tool_calls)).toEqual([
+      toolCallEntry("f", '{"x":1}', "a"),
+      toolCallEntry("g", "{}", "b"),
+    ]);
+  });
+
+  it("ignores a missing or malformed delta list", () => {
+    const message: Record<string, unknown> = { content: "hi" };
+    mergeToolCallDeltas(message, undefined);
+    mergeToolCallDeltas(message, [null, "x"]);
+
+    expect(toolCallEntries(message.tool_calls)).toEqual([]);
   });
 });
 

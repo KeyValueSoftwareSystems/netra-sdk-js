@@ -58,6 +58,40 @@ const CHUNKS = [
   { data: "[DONE]" },
 ];
 
+/** A streamed reply that only calls tools: call 1's arguments arrive in two fragments, around call 2. */
+const TOOL_CALL_CHUNKS = [
+  {
+    data: chunk({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "get_weather", arguments: "" } }],
+    }),
+  },
+  { data: chunk({ tool_calls: [{ index: 0, function: { arguments: '{"city":' } }] }) },
+  {
+    data: chunk({
+      tool_calls: [{ index: 1, id: "call_2", type: "function", function: { name: "get_time", arguments: "{}" } }],
+    }),
+  },
+  { data: chunk({ tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] }) },
+  { data: chunk({}, "tool_calls") },
+  { data: "[DONE]" },
+];
+
+const TOOL_CALL_OUTPUT = [
+  {
+    role: "assistant",
+    content: JSON.stringify({ name: "get_weather", arguments: '{"city":"Paris"}' }),
+    tool_call_id: "call_1",
+  },
+  {
+    role: "assistant",
+    content: JSON.stringify({ name: "get_time", arguments: "{}" }),
+    tool_call_id: "call_2",
+    finish_reason: "tool_calls",
+  },
+];
+
 /**
  * The Decisions API ships in openai >= 7.30.0 and the dev dependency is 6.x, so
  * this mirrors v7's `Decisions` resource: a `create` that POSTs to /decisions
@@ -257,6 +291,15 @@ describe("OpenAI instrumentation", () => {
       const [span] = tracing.spans("openai.chat");
       expect(span.status.code).toBe(SpanStatusCode.OK);
       expect(JSON.stringify(span.attributes)).toContain("Hello");
+    });
+
+    it("records streamed tool calls, joining each call's fragments", async () => {
+      server.handle((_req, res) => sendSSE(res, TOOL_CALL_CHUNKS));
+
+      await collect(await client.chat.completions.create({ ...PARAMS, stream: true }));
+
+      const [span] = tracing.spans("openai.chat");
+      expect(JSON.parse(span.attributes["output"] as string)).toEqual(TOOL_CALL_OUTPUT);
     });
 
     it("chat.completions.stream().finalChatCompletion() works", async () => {
