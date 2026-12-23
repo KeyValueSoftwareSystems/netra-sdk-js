@@ -302,6 +302,69 @@ describe("OpenAI instrumentation", () => {
       expect(JSON.parse(span.attributes["output"] as string)).toEqual(TOOL_CALL_OUTPUT);
     });
 
+    function responseEvent(type: string, status: string, output: unknown[]) {
+      const response = {
+        id: "resp_1",
+        object: "response",
+        created_at: 1,
+        model: "gpt-test",
+        status,
+        output,
+        usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+      };
+      return { event: type, data: { type, sequence_number: 1, response } };
+    }
+
+    it("records a streamed Responses API reply that is a tool call", async () => {
+      const call = {
+        type: "function_call",
+        id: "fc_1",
+        call_id: "call_1",
+        name: "get_weather",
+        arguments: '{"city":"Paris"}',
+        status: "completed",
+      };
+      server.handle((_req, res) =>
+        sendSSE(res, [responseEvent("response.completed", "completed", [call])]),
+      );
+
+      await collect(
+        await client.responses.create({ model: "gpt-test", input: "Weather?", stream: true }),
+      );
+
+      const [span] = tracing.spans("openai.response");
+      expect(JSON.parse(span.attributes["output"] as string)).toEqual([
+        {
+          role: "assistant",
+          content: JSON.stringify({ name: "get_weather", arguments: '{"city":"Paris"}' }),
+          tool_call_id: "call_1",
+        },
+      ]);
+    });
+
+    it("records the output and usage of an incomplete Responses API stream", async () => {
+      const message = {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: "Partial", annotations: [] }],
+      };
+      server.handle((_req, res) =>
+        sendSSE(res, [responseEvent("response.incomplete", "incomplete", [message])]),
+      );
+
+      await collect(
+        await client.responses.create({ model: "gpt-test", input: "Hi", stream: true }),
+      );
+
+      const [span] = tracing.spans("openai.response");
+      expect(JSON.parse(span.attributes["output"] as string)).toEqual([
+        { role: "assistant", content: "Partial" },
+      ]);
+      expect(span.attributes["gen_ai.usage.total_tokens"] ?? span.attributes["llm.usage.total_tokens"]).toBe(8);
+    });
+
     it("chat.completions.stream().finalChatCompletion() works", async () => {
       const final = await client.chat.completions
         .stream(PARAMS)

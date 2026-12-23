@@ -30,6 +30,13 @@ describe("tool entries", () => {
     expect(toolCallEntry("get_weather", {})).not.toHaveProperty("tool_call_id");
   });
 
+  it("records a call without args with empty arguments, so it still reads as a tool call", () => {
+    expect(toolCallEntry("get_time", undefined)).toEqual({
+      role: "assistant",
+      content: JSON.stringify({ name: "get_time", arguments: {} }),
+    });
+  });
+
   it("records a tool result as a tool entry, encoding non-text results as JSON", () => {
     expect(toolResultEntry("sunny", "call_1")).toEqual({
       role: "tool",

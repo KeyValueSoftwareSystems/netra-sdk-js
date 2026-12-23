@@ -39,7 +39,9 @@ export function buildMessages(entries: readonly object[]): string {
 
 /** Build the entry for one tool call: `content` holds `{name, arguments}`, `tool_call_id` the call id. */
 export function toolCallEntry(name: unknown, args: unknown, callId?: unknown): TracedMessage {
-  return withCallId({ role: "assistant", content: toJson({ name, arguments: args }) }, callId);
+  // A call to a tool without parameters can come without args (Gemini). JSON drops an undefined
+  // `arguments`, and without it the backend reads the call as the assistant's reply, so record `{}`.
+  return withCallId({ role: "assistant", content: toJson({ name, arguments: args ?? {} }) }, callId);
 }
 
 /** Build the entry for one tool result, linked to its call by `tool_call_id`. */

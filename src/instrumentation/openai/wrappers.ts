@@ -127,15 +127,35 @@ abstract class BaseStreamHandler {
       this.completeResponse.usage = chunkDict.usage;
     }
 
-    // Responses API: final response object arrives in a chunk
+    // Responses API: final response object arrives in a chunk. An incomplete response
+    // (e.g. cut at max_output_tokens) still carries the output produced so far.
     const responseChunk = chunkDict.response as
       | Record<string, unknown>
       | undefined;
-    if (responseChunk?.status === "completed") {
+    if (
+      responseChunk?.status === "completed" ||
+      responseChunk?.status === "incomplete"
+    ) {
       const outputs = (responseChunk.output ?? []) as Array<
         Record<string, unknown>
       >;
       for (const out of outputs) {
+        if (out.type === "function_call") {
+          this.completeResponse.choices.push({
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [
+                {
+                  id: out.call_id,
+                  type: "function",
+                  function: { name: out.name, arguments: out.arguments },
+                },
+              ],
+            },
+          });
+          continue;
+        }
         const content = out.content as
           | Array<Record<string, unknown>>
           | undefined;
