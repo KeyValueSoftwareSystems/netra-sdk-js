@@ -233,7 +233,8 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
       });
     }
 
-    if (chunkDict.usage) this.completeResponse.usage = chunkDict.usage;
+    const usage = chunkDict.usage ?? chunkDict.x_groq?.usage;
+    if (usage) this.completeResponse.usage = usage;
 
     if (chunkDict.response?.status === "completed") {
       const outputs = chunkDict.response.output || [];
@@ -323,7 +324,8 @@ class AsyncStreamCollector {
       });
     }
 
-    if (chunkDict.usage) this.completeResponse.usage = chunkDict.usage;
+    const usage = chunkDict.usage ?? (chunkDict.x_groq as { usage?: unknown } | undefined)?.usage;
+    if (usage) this.completeResponse.usage = usage;
 
     // Response API
     if ((chunkDict.response as any)?.status === "completed") {

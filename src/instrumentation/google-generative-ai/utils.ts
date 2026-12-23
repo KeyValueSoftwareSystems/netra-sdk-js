@@ -9,7 +9,7 @@
 
 import { Span } from "@opentelemetry/api";
 import { safeStringify } from "../../utils/serialization";
-import { toolCallEntry } from "../message-builder";
+import { toolCallEntry, toolResultEntry } from "../message-builder";
 import { SpanAttributes } from "../span-attributes";
 import {
   isTraceContentEnabled,
@@ -178,6 +178,21 @@ function joinTextParts(parts: Array<Record<string, unknown>>): string {
     .join("");
 }
 
+/** A tool call entry per function call part and a tool result entry per function response part. */
+function toolPartEntries(parts: unknown[]): TracedMessage[] {
+  const entries: TracedMessage[] = [];
+  for (const part of parts) {
+    const call = (part as any)?.functionCall;
+    const result = (part as any)?.functionResponse;
+    if (call && typeof call === "object") {
+      entries.push(toolCallEntry(call.name, call.args, call.id));
+    } else if (result && typeof result === "object") {
+      entries.push(toolResultEntry(result.response, result.id));
+    }
+  }
+  return entries;
+}
+
 /** Extract the prompt messages from a Google Generative AI request. */
 function _buildPromptMessages(
   kwargs: Record<string, unknown>,
@@ -222,6 +237,7 @@ function _buildPromptMessages(
         if (textContent) {
           messages.push({ role, content: textContent });
         }
+        messages.push(...toolPartEntries(parts));
       }
     }
   }
@@ -249,6 +265,7 @@ function _buildPromptMessages(
     if (textParts) {
       messages.push({ role: "user", content: textParts });
     }
+    messages.push(...toolPartEntries(args));
     return messages;
   }
 
@@ -264,6 +281,7 @@ function _buildPromptMessages(
       const inlineDataCount = parts.filter((p) => p.inlineData !== undefined).length;
       if (inlineDataCount > 0) message.inline_data_count = inlineDataCount;
       if (message.content || inlineDataCount > 0) messages.push(message);
+      messages.push(...toolPartEntries(parts));
     }
   }
 

@@ -365,6 +365,77 @@ describe("OpenAI instrumentation", () => {
       expect(span.attributes["gen_ai.usage.total_tokens"] ?? span.attributes["llm.usage.total_tokens"]).toBe(8);
     });
 
+    it("records a streamed Responses API reply's model, id and incomplete reason", async () => {
+      const incomplete = responseEvent("response.incomplete", "incomplete", []);
+      (incomplete.data.response as Record<string, unknown>).incomplete_details = { reason: "max_output_tokens" };
+      server.handle((_req, res) =>
+        sendSSE(res, [responseEvent("response.created", "in_progress", []), incomplete]),
+      );
+
+      await collect(
+        await client.responses.create({ model: "gpt-test", input: "Hi", stream: true }),
+      );
+
+      const [span] = tracing.spans("openai.response");
+      expect(span.attributes["gen_ai.response.model"]).toBe("gpt-test");
+      expect(span.attributes["llm.response.id"]).toBe("resp_1");
+      expect(span.attributes["gen_ai.response.finish_reason"]).toBe("max_output_tokens");
+    });
+
+    it("records a streamed Responses API refusal and custom tool call", async () => {
+      const refusal = {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "refusal", refusal: "I can't help with that." }],
+      };
+      const call = {
+        type: "custom_tool_call",
+        id: "ctc_1",
+        call_id: "call_1",
+        name: "run_sql",
+        input: "SELECT 1",
+        status: "completed",
+      };
+      server.handle((_req, res) =>
+        sendSSE(res, [responseEvent("response.completed", "completed", [refusal, call])]),
+      );
+
+      await collect(
+        await client.responses.create({ model: "gpt-test", input: "Hi", stream: true }),
+      );
+
+      const [span] = tracing.spans("openai.response");
+      expect(JSON.parse(span.attributes["output"] as string)).toEqual([
+        { role: "assistant", content: "I can't help with that." },
+        {
+          role: "assistant",
+          content: JSON.stringify({ name: "run_sql", arguments: "SELECT 1" }),
+          tool_call_id: "call_1",
+        },
+      ]);
+      expect(span.attributes["gen_ai.response.finish_reason"]).toBeUndefined();
+    });
+
+    it("records a streamed Chat Completions refusal", async () => {
+      server.handle((_req, res) =>
+        sendSSE(res, [
+          { data: chunk({ role: "assistant", content: null, refusal: "I can't " }) },
+          { data: chunk({ refusal: "help with that." }) },
+          { data: chunk({}, "stop") },
+          { data: "[DONE]" },
+        ]),
+      );
+
+      await collect(await client.chat.completions.create({ ...PARAMS, stream: true }));
+
+      const [span] = tracing.spans("openai.chat");
+      expect(JSON.parse(span.attributes["output"] as string)).toEqual([
+        { role: "assistant", content: "I can't help with that.", finish_reason: "stop" },
+      ]);
+    });
+
     it("chat.completions.stream().finalChatCompletion() works", async () => {
       const final = await client.chat.completions
         .stream(PARAMS)

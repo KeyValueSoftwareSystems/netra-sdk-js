@@ -5,6 +5,7 @@
 
 import { Span, context, type Context as OTelContext } from "@opentelemetry/api";
 import { safeStringify } from "../utils/serialization";
+import { toJson } from "./json-budget";
 import {
   buildMessages,
   toolCallEntries,
@@ -149,6 +150,13 @@ function setModelParams(span: Span, kwargs: Record<string, unknown>): void {
   }
 }
 
+// Responses API item types that carry a tool call, mapped to the key holding its arguments.
+const RESPONSE_TOOL_CALL_ARGUMENT_KEYS = new Map<unknown, string>([
+  ["function_call", "arguments"],
+  ["custom_tool_call", "input"],
+]);
+const RESPONSE_TOOL_OUTPUT_TYPES = new Set<unknown>(["function_call_output", "custom_tool_call_output"]);
+
 /**
  * Extracts input messages for OpenAI-compatible request shapes:
  *   - "chat": messages[] (standard Chat Completions API)
@@ -190,11 +198,12 @@ export function buildInputMessages(
     } else if (Array.isArray(input)) {
       for (const msg of input) {
         if (!isDict(msg)) continue;
-        if (msg.type === "function_call") {
-          if (hasContent(msg.name) || hasContent(msg.arguments)) {
-            messages.push(toolCallEntry(msg.name ?? "", msg.arguments ?? "", msg.call_id));
+        const argsKey = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(msg.type);
+        if (argsKey) {
+          if (hasContent(msg.name) || hasContent(msg[argsKey])) {
+            messages.push(toolCallEntry(msg.name ?? "", msg[argsKey] ?? "", msg.call_id));
           }
-        } else if (msg.type === "function_call_output") {
+        } else if (RESPONSE_TOOL_OUTPUT_TYPES.has(msg.type)) {
           if (hasContent(msg.output)) {
             messages.push(toolResultEntry(msg.output, msg.call_id));
           }
@@ -291,7 +300,9 @@ export function buildOutputMessages(
 
       const choiceMessages: TracedMessage[] = [];
       if (hasContent(msg.content)) {
-        choiceMessages.push({ role: msg.role || "assistant", content: String(msg.content) });
+        choiceMessages.push({ role: msg.role || "assistant", content: messageContentText(msg.content) });
+      } else if (hasContent(msg.refusal)) {
+        choiceMessages.push({ role: msg.role || "assistant", content: String(msg.refusal) });
       }
       choiceMessages.push(...toolCallEntries(msg.tool_calls ?? msg.toolCalls));
 
@@ -323,8 +334,9 @@ export function buildOutputMessages(
 
     if (hasOutputArray) {
       for (const element of response.output as Array<Record<string, any>>) {
-        if (element.type === "function_call") {
-          messages.push(toolCallEntry(element.name ?? "", element.arguments ?? "", element.call_id));
+        const argsKey = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(element.type);
+        if (argsKey) {
+          messages.push(toolCallEntry(element.name ?? "", element[argsKey] ?? "", element.call_id));
           continue;
         }
         if (!Array.isArray(element.content)) continue;
@@ -332,6 +344,10 @@ export function buildOutputMessages(
           // Only include text from output[] when output_text has not already covered it
           if (!hasOutputText && hasContent(chunk.text)) {
             messages.push({ role: "assistant", content: String(chunk.text) });
+          }
+          // output_text never contains refusals
+          if (chunk.type === "refusal" && hasContent(chunk.refusal)) {
+            messages.push({ role: "assistant", content: String(chunk.refusal) });
           }
           // Always capture tool_use blocks — output_text never contains these
           if (chunk.type === "tool_use" && chunk.name) {
@@ -356,6 +372,18 @@ export function buildOutputMessages(
   }
 
   return messages;
+}
+
+/**
+ * A reply's `content` as text. Content chunks (Mistral) give the text of their
+ * text chunks, or the chunks as JSON when none is text.
+ */
+function messageContentText(content: unknown): string {
+  if (!Array.isArray(content)) return String(content);
+  const texts = content
+    .filter((chunk) => isDict(chunk) && chunk.type === "text" && typeof chunk.text === "string")
+    .map((chunk) => chunk.text as string);
+  return texts.length > 0 ? texts.join("") : toJson(content);
 }
 
 /** Records `messages` as the span's `input` list, unless content tracing is off. */
@@ -476,6 +504,13 @@ function setFinishReason(span: Span, response: Record<string, unknown>): void {
       span.setAttribute("gen_ai.response.finish_reason", String(reason));
     }
   }
+
+  // Responses API: why an incomplete response stopped (e.g. max_output_tokens, content_filter).
+  const incompleteReason = (response.incomplete_details as { reason?: unknown } | null | undefined)?.reason;
+  if (incompleteReason) {
+    span.setAttribute(SpanAttributes.LLM_RESPONSE_FINISH_REASON, String(incompleteReason));
+    span.setAttribute("gen_ai.response.finish_reason", String(incompleteReason));
+  }
 }
 
 // OpenAI splits GPT-5.6+ cache writes by TTL; each tier is billed at a different rate.
@@ -511,7 +546,7 @@ function setUsageAttributes(
     | undefined;
   if (!usage) return;
 
-  const promptTokens = usage.prompt_tokens ?? usage.input_tokens;
+  const promptTokens = usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens;
   if (promptTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_PROMPT_TOKENS,
@@ -519,7 +554,7 @@ function setUsageAttributes(
     );
   }
 
-  const completionTokens = usage.completion_tokens ?? usage.output_tokens;
+  const completionTokens = usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens;
   if (completionTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_COMPLETION_TOKENS,
@@ -527,7 +562,7 @@ function setUsageAttributes(
     );
   }
 
-  const totalTokens = usage.total_tokens;
+  const totalTokens = usage.total_tokens ?? usage.totalTokens;
   if (totalTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_TOTAL_TOKENS,

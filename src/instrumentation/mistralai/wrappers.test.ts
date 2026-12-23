@@ -51,4 +51,24 @@ describe("Mistral streaming", () => {
     ]);
     expect(trace.getActiveSpan()).toBeUndefined();
   });
+
+  it("records only the text of streamed content chunks, and camelCase usage", () => {
+    const span = tracing.provider.getTracer("test").startSpan("mistralai.chat.chunks");
+    const events = [
+      event({ role: "assistant", content: [{ type: "thinking", thinking: [{ type: "text", text: "Hmm." }] }] }),
+      event({ content: [{ type: "text", text: "Par" }] }),
+      event({ content: "is." }, "stop"),
+      { data: { model: "mistral-test", choices: [], usage: { promptTokens: 4, completionTokens: 3, totalTokens: 7 } } },
+    ];
+    const requestKwargs = { model: "mistral-test", messages: [{ role: "user", content: "Capital of France?" }] };
+
+    [...new StreamingWrapper(span, events, Date.now(), requestKwargs)];
+
+    const [finished] = tracing.spans("mistralai.chat.chunks");
+    expect(JSON.parse(finished.attributes["output"] as string)).toEqual([
+      { role: "assistant", content: "Paris.", finish_reason: "stop" },
+    ]);
+    expect(finished.attributes["gen_ai.usage.prompt_tokens"]).toBe(4);
+    expect(finished.attributes["llm.usage.total_tokens"]).toBe(7);
+  });
 });

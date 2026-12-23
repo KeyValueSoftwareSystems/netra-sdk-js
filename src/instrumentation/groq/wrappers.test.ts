@@ -164,6 +164,21 @@ describe("Groq instrumentation", () => {
     expect(JSON.parse(spans[spans.length - 1].attributes["output"] as string)).toEqual(TOOL_CALL_OUTPUT);
   });
 
+  it("records the usage Groq sends in x_groq on the last chunk of a stream", async () => {
+    const last = {
+      ...chunk({}, "stop"),
+      x_groq: { id: "req_1", usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } },
+    };
+    server.handle((_req, res) => sendSSE(res, [...CHUNKS.slice(0, 2), { data: last }, { data: "[DONE]" }]));
+
+    await collect(await client.chat.completions.create({ ...PARAMS, stream: true }));
+
+    const [span] = tracing.spans("groq.chat");
+    expect(span.attributes["gen_ai.usage.prompt_tokens"]).toBe(5);
+    expect(span.attributes["gen_ai.usage.completion_tokens"]).toBe(2);
+    expect(span.attributes["llm.usage.total_tokens"]).toBe(7);
+  });
+
   it("toReadableStream() works and still ends the span", async () => {
     server.handle((_req, res) => sendSSE(res, CHUNKS));
 

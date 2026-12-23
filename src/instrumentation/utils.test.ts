@@ -176,6 +176,27 @@ describe("instrumentation message capture", () => {
         { role: "tool", content: "sunny", tool_call_id: "call_1" },
       ]);
     });
+
+    it("records custom tool calls and their outputs like function calls", () => {
+      const attributes = captureRequest(
+        {
+          input: [
+            { type: "custom_tool_call", name: "run_sql", input: "SELECT 1", call_id: "call_1" },
+            { type: "custom_tool_call_output", output: "1", call_id: "call_1" },
+          ],
+        },
+        "response",
+      );
+
+      expect(JSON.parse(attributes.input as string)).toEqual([
+        {
+          role: "assistant",
+          content: JSON.stringify({ name: "run_sql", arguments: "SELECT 1" }),
+          tool_call_id: "call_1",
+        },
+        { role: "tool", content: "1", tool_call_id: "call_1" },
+      ]);
+    });
   });
 
   describe("output", () => {
@@ -265,6 +286,98 @@ describe("instrumentation message capture", () => {
         },
       ]);
       expect(indexedKeys(attributes)).toEqual([]);
+    });
+
+    it("records a Chat Completions refusal when there is no content", () => {
+      const attributes = captureResponse({
+        choices: [
+          { finish_reason: "stop", message: { role: "assistant", content: null, refusal: "I can't help with that." } },
+        ],
+      });
+
+      expect(JSON.parse(attributes.output as string)).toEqual([
+        { role: "assistant", content: "I can't help with that.", finish_reason: "stop" },
+      ]);
+    });
+
+    it("records the text of Mistral content chunks", () => {
+      const attributes = captureResponse({
+        choices: [
+          {
+            finishReason: "stop",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "thinking", thinking: [{ type: "text", text: "Hmm." }] },
+                { type: "text", text: "Paris." },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(JSON.parse(attributes.output as string)).toEqual([
+        { role: "assistant", content: "Paris.", finish_reason: "stop" },
+      ]);
+    });
+
+    it("records content chunks as JSON when none of them is text", () => {
+      const content = [{ type: "thinking", thinking: [{ type: "text", text: "Hmm." }] }];
+      const attributes = captureResponse({ choices: [{ message: { role: "assistant", content } }] });
+
+      expect(JSON.parse(attributes.output as string)).toEqual([
+        { role: "assistant", content: JSON.stringify(content) },
+      ]);
+    });
+
+    it("records Responses API refusals and custom tool calls", () => {
+      const attributes = captureResponse({
+        output: [
+          { type: "message", role: "assistant", content: [{ type: "refusal", refusal: "I can't help with that." }] },
+          { type: "custom_tool_call", name: "run_sql", input: "SELECT 1", call_id: "call_1" },
+        ],
+      });
+
+      expect(JSON.parse(attributes.output as string)).toEqual([
+        { role: "assistant", content: "I can't help with that." },
+        {
+          role: "assistant",
+          content: JSON.stringify({ name: "run_sql", arguments: "SELECT 1" }),
+          tool_call_id: "call_1",
+        },
+      ]);
+    });
+
+    it("records an incomplete Responses API reply's reason as the finish reason", () => {
+      const attributes = captureResponse({
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [],
+      });
+
+      expect(attributes["gen_ai.response.finish_reason"]).toBe("max_output_tokens");
+      expect(attributes["llm.response.finish_reason"]).toBe("max_output_tokens");
+    });
+
+    it("records no finish reason for a completed Responses API reply", () => {
+      const attributes = captureResponse({
+        status: "completed",
+        incomplete_details: null,
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Hi" }] }],
+      });
+
+      expect(attributes["gen_ai.response.finish_reason"]).toBeUndefined();
+    });
+
+    it("records camelCase (Mistral) token usage", () => {
+      const attributes = captureResponse({
+        choices: [{ message: { role: "assistant", content: "Hi" } }],
+        usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 },
+      });
+
+      expect(attributes["gen_ai.usage.prompt_tokens"]).toBe(5);
+      expect(attributes["gen_ai.usage.completion_tokens"]).toBe(2);
+      expect(attributes["llm.usage.total_tokens"]).toBe(7);
     });
   });
 });

@@ -105,7 +105,7 @@ abstract class BaseStreamHandler {
         const index = Number(choice.index ?? 0);
         this.ensureChoice(index);
         const delta = (choice.delta ?? {}) as Record<string, unknown>;
-        if (delta.content || delta.tool_calls) {
+        if (delta.content || delta.tool_calls || delta.refusal) {
           const entry = this.completeResponse.choices[index];
           if (!entry.message) {
             entry.message = { role: "assistant", content: "" };
@@ -113,6 +113,9 @@ abstract class BaseStreamHandler {
           const msg = entry.message as Record<string, unknown>;
           if (delta.content) {
             msg.content = String(msg.content ?? "") + String(delta.content);
+          }
+          if (delta.refusal) {
+            msg.refusal = String(msg.refusal ?? "") + String(delta.refusal);
           }
           mergeToolCallDeltas(msg, delta.tool_calls);
         }
@@ -132,6 +135,12 @@ abstract class BaseStreamHandler {
     const responseChunk = chunkDict.response as
       | Record<string, unknown>
       | undefined;
+    if (responseChunk?.model) {
+      this.completeResponse.model = String(responseChunk.model);
+    }
+    if (responseChunk?.id) {
+      this.completeResponse.id = String(responseChunk.id);
+    }
     if (
       responseChunk?.status === "completed" ||
       responseChunk?.status === "incomplete"
@@ -140,7 +149,8 @@ abstract class BaseStreamHandler {
         Record<string, unknown>
       >;
       for (const out of outputs) {
-        if (out.type === "function_call") {
+        if (out.type === "function_call" || out.type === "custom_tool_call") {
+          const args = out.type === "custom_tool_call" ? out.input : out.arguments;
           this.completeResponse.choices.push({
             message: {
               role: "assistant",
@@ -149,7 +159,7 @@ abstract class BaseStreamHandler {
                 {
                   id: out.call_id,
                   type: "function",
-                  function: { name: out.name, arguments: out.arguments },
+                  function: { name: out.name, arguments: args },
                 },
               ],
             },
@@ -162,12 +172,15 @@ abstract class BaseStreamHandler {
         if (Array.isArray(content)) {
           for (const item of content) {
             this.completeResponse.choices.push({
-              message: { role: "assistant", content: String(item.text ?? "") },
+              message: { role: "assistant", content: String(item.text ?? item.refusal ?? "") },
             });
           }
         }
       }
       this.completeResponse.usage = responseChunk.usage ?? {};
+      if (responseChunk.incomplete_details) {
+        this.completeResponse.incomplete_details = responseChunk.incomplete_details;
+      }
     }
 
     this.span.addEvent("llm.content.completion.chunk");
