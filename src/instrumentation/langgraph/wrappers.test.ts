@@ -6,10 +6,12 @@
  */
 import { context, trace } from "@opentelemetry/api";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Span } from "@opentelemetry/api";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setupTracing } from "../../__fixtures__/llm-test-utils";
 import { NetraLanggraphInstrumentor } from "./index";
+import { setLlmRequestAttributes, setToolAttributes } from "./utils";
 
 const WORKFLOW = "Langgraph.workflow";
 
@@ -50,8 +52,13 @@ describe("LangGraph instrumentation", () => {
   });
 
   beforeEach(() => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "true");
     tracing.exporter.reset();
     nodeSpanIds = [];
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("stream() yields LangGraph's own chunks", async () => {
@@ -101,5 +108,55 @@ describe("LangGraph instrumentation", () => {
     for (const span of tracing.spans(WORKFLOW)) {
       expect(span.parentSpanContext?.spanId).toBe(requestId);
     }
+  });
+
+  it("records no graph input or output with content tracing off", async () => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "false");
+    await graph.invoke({ question: "secret question" });
+    const chunks = await collect(await graph.stream({ question: "secret question" }));
+
+    expect(chunks).toEqual([{ respond: { answer: "answer to secret question" } }]);
+    expect(tracing.spans(WORKFLOW)).toHaveLength(2);
+    for (const span of tracing.exporter.getFinishedSpans()) {
+      expect(JSON.stringify(span.attributes)).not.toContain("secret question");
+    }
+  });
+});
+
+describe("LangGraph LLM and tool spans with content tracing off", () => {
+  function capture(write: (span: Span) => void): Record<string, unknown> {
+    const attributes: Record<string, unknown> = {};
+    const span = {
+      setAttribute(key: string, value: unknown) {
+        attributes[key] = value;
+        return span;
+      },
+    } as unknown as Span;
+    write(span);
+    return attributes;
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "false");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("records the model but not the prompts", () => {
+    const attributes = capture((span) =>
+      setLlmRequestAttributes(span, { ls_model_name: "gpt-test" }, ["Human: secret prompt"], {}),
+    );
+
+    expect(attributes).toEqual({ "gen_ai.request.model": "gpt-test" });
+  });
+
+  it("records the span type but not the tool input or output", () => {
+    const attributes = capture((span) =>
+      setToolAttributes(span, "lookup", { query: "secret" }, "secret result", { thread: "t1" }, ["tag"]),
+    );
+
+    expect(attributes).toEqual({ "netra.span.type": "TOOL" });
   });
 });

@@ -29,7 +29,6 @@ import {
 const LANGGRAPH_INSTRUMENTATION_ACTIVE = createContextKey("netra.langgraph.active");
 
 import {
-  NetraLanggraphAttributes,
   setChainInputAttributes,
   setChainOutputAttributes,
   setGraphInputAttributes,
@@ -530,10 +529,7 @@ export class LanggraphWrapper {
       finalize: (status) => {
         try {
           if (status === "ok") {
-            span.setAttribute(
-              NetraLanggraphAttributes.entityOutput,
-              JSON.stringify({ outputs: output }),
-            );
+            setGraphOutputAttributes(span, output);
           }
         } finally {
           span.end();

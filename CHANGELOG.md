@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
+
+### Changed
+
+- **Long Conversations Stay Valid JSON**: When `input`/`output` exceed `NETRA_SPAN_ATTRIBUTE_MAX_SIZE`, long contents are shortened and marked `__truncated__`, every message keeping its place, so a long system prompt no longer pushes the user message out of the list. When that isn't enough, the oldest messages are dropped.
+- **One Shape for Tool Calls**: A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: `@google/genai` requests record earlier function calls and responses in `contents` as JSON text inside the message, and `@google/generative-ai` requests record only the text parts of earlier turns. Before, tool calls in `output` were `tool` entries without the id, assistant tool-call messages in a Chat Completions request were dropped, and Anthropic tool results held `{tool_use_id, content, is_error}`. A Chat Completions choice's `finish_reason` is recorded on its last entry.
+- **Mistral Inline Images and Documents**: Base64 images and documents in Mistral message chunks are recorded as `[image]` / `[file]`, as on OpenAI decision spans.
+
+### Fixed
+
+- **Scrubbing Fails Closed**: When scrubbing an attribute fails, the attribute is recorded as `[SCRUBBED]` instead of its unscrubbed value.
+- **Scrubbing Keeps JSON Valid**: An attribute holding a JSON object or array, such as `input` / `output`, is scrubbed value by value, so it stays valid JSON and a secret at the end of one message no longer swallows the next. Keys inside it are scrubbed too, and the value of a credential key (matched by whole word, such as `password`, `api_key` or `accessToken`) is replaced, including inside tool-call arguments (`"password": "hunter2"`). JSON that can't be parsed, or is nested too deep, is scrubbed as plain text.
+- **Content Tracing Off for OpenAI Agents and LangGraph**: With `traceContent: false`, OpenAI Agents and LangGraph spans no longer record prompts, replies, graph and node inputs/outputs, or tool arguments and results. Model, usage, names and errors are still recorded.
+- **OpenAI Agents Tool Call IDs**: Function calls and results in an Agents SDK span's input now keep their `tool_call_id`; the SDK names the field `callId`, which was not read before.
+- **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
+- **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
+
 ## [1.14.0] - 2026-12-02
 
 ### Added

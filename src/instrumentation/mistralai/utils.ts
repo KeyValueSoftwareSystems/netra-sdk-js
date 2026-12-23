@@ -6,7 +6,9 @@
  */
 
 import { Span } from "@opentelemetry/api";
+import { withoutInlineData } from "../json-budget";
 import {
+  isTraceContentEnabled,
   modelAsDict,
   setRequestAttributes as setBaseRequestAttributes,
   setResponseAttributes as setBaseResponseAttributes,
@@ -25,8 +27,10 @@ export function setRequestAttributes(
   kwargs: Record<string, unknown>,
   requestType: string
 ): void {
-  // Set shared/common attributes first
-  setBaseRequestAttributes(span, kwargs, requestType, "mistralai");
+  // Set shared/common attributes first. Base64 images and documents in message
+  // chunks are recorded as `[image]` / `[file]`.
+  const messages = isTraceContentEnabled() ? withoutInlineData(kwargs.messages) : kwargs.messages;
+  setBaseRequestAttributes(span, { ...kwargs, messages }, requestType, "mistralai");
 
   // MistralAI-specific: Agent ID (agents API)
   if (kwargs.agentId) {

@@ -8,7 +8,9 @@
  *
  * Handles both pre-serialized string values (the normal path when
  * SerializationSpanProcessor is active) and raw objects/arrays (defensive
- * fallback for custom pipelines that skip serialization).
+ * fallback for custom pipelines that skip serialization). A string holding a
+ * JSON object or array (e.g. the `input` / `output` message lists) is scrubbed
+ * value by value, so it stays valid JSON.
  *
  * Wraps in onStart to avoid unreliable _attributes mutation in onEnd.
  * MUST be registered BEFORE SerializationSpanProcessor so it forms the
@@ -74,6 +76,13 @@ const SENSITIVE_KEYS = new Set([
 
 const SCRUB_REPLACEMENT = "[SCRUBBED]";
 
+// JSON nested deeper than this (counting JSON inside JSON strings) is scrubbed as plain text.
+const MAX_JSON_DEPTH = 100;
+
+const JSON_CONTAINER_START = /^\s*[[{]/;
+
+class JsonTooDeepError extends Error {}
+
 type SetAttributeFn = (key: string, value: AttributeValue) => Span;
 
 function isSensitiveKey(key: string): boolean {
@@ -105,6 +114,131 @@ function scrubStringValue(value: string): string {
   return scrubbed;
 }
 
+// Words that make a key inside JSON (tool arguments, message lists) sensitive.
+const SENSITIVE_JSON_KEY_WORDS = new Set([
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "secrets",
+  "credential",
+  "credentials",
+  "cookie",
+  "authorization",
+  "bearer",
+]);
+// Keys sensitive only as a whole, so that e.g. `author` or `max_tokens` are kept.
+const SENSITIVE_JSON_KEYS = new Set(["auth", "apikey", "token"]);
+// `<qualifier>_key` / `<qualifier>_token`, e.g. `api_key`, `accessToken`, but not `keyword` or `sort_key`.
+const SENSITIVE_KEY_QUALIFIERS = new Set([
+  "api",
+  "private",
+  "secret",
+  "access",
+  "refresh",
+  "session",
+  "id",
+  "auth",
+  "client",
+  "encryption",
+  "signing",
+]);
+
+/**
+ * Whether a key inside JSON holds a credential. Matched by whole words of the key (`dbPassword`,
+ * `x-api-key`, `access_token`) rather than by substring as attribute keys are, so ordinary
+ * argument names such as `author`, `keyword` or `timespan` keep their values.
+ */
+function isSensitiveJsonKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (SENSITIVE_JSON_KEYS.has(normalized)) return true;
+  const words = normalized.split("_");
+  if (words.some((word) => SENSITIVE_JSON_KEY_WORDS.has(word))) return true;
+  const last = words[words.length - 1];
+  return (
+    (last === "key" || last === "token") &&
+    words.length > 1 &&
+    SENSITIVE_KEY_QUALIFIERS.has(words[words.length - 2])
+  );
+}
+
+/**
+ * Scrub a string. One holding a JSON object or array is parsed and scrubbed value by value,
+ * then re-serialised only if something changed, so it stays valid JSON; anything else, or
+ * JSON nested too deep, is scrubbed as plain text.
+ */
+function scrubText(value: string, depth = 0): string {
+  if (!JSON_CONTAINER_START.test(value)) return scrubStringValue(value);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return scrubStringValue(value);
+  }
+  try {
+    const scrubbed = scrubJsonValue(parsed, depth + 1);
+    return scrubbed === parsed ? value : JSON.stringify(scrubbed);
+  } catch (e) {
+    if (e instanceof JsonTooDeepError || e instanceof RangeError) return scrubStringValue(value);
+    throw e;
+  }
+}
+
+/** Scrub a parsed JSON value; returns `value` itself when nothing changed. */
+function scrubJsonValue(value: unknown, depth: number): unknown {
+  if (depth > MAX_JSON_DEPTH) throw new JsonTooDeepError();
+  if (typeof value === "string") return scrubText(value, depth);
+  if (typeof value === "number") {
+    // A number can still be a card or phone number.
+    const text = String(value);
+    return scrubStringValue(text) === text ? value : SCRUB_REPLACEMENT;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const items = value.map((item) => {
+      const scrubbed = scrubJsonValue(item, depth + 1);
+      changed ||= scrubbed !== item;
+      return scrubbed;
+    });
+    return changed ? items : value;
+  }
+  if (typeof value === "object" && value !== null) {
+    return scrubJsonObject(value as Record<string, unknown>, depth);
+  }
+  return value;
+}
+
+/**
+ * Scrub a parsed JSON object: a sensitive key's value is replaced, as for attribute keys,
+ * and keys are scrubbed for patterns. A scrubbed key that clashes with another key gets a
+ * numeric suffix, so no value is lost.
+ */
+function scrubJsonObject(obj: Record<string, unknown>, depth: number): Record<string, unknown> {
+  const has = (target: object, key: string) => Object.prototype.hasOwnProperty.call(target, key);
+  // No prototype, so a "__proto__" key stays a plain key.
+  const result: Record<string, unknown> = Object.create(null);
+  let changed = false;
+  for (const [key, item] of Object.entries(obj)) {
+    let newKey = scrubStringValue(key);
+    if (newKey !== key) {
+      const base = newKey;
+      for (let suffix = 1; has(result, newKey) || has(obj, newKey); suffix++) {
+        newKey = `${base}_${suffix}`;
+      }
+    }
+    const scrubbed = isSensitiveJsonKey(key) && typeof item !== "object"
+      ? SCRUB_REPLACEMENT
+      : scrubJsonValue(item, depth + 1);
+    changed ||= newKey !== key || scrubbed !== item;
+    result[newKey] = scrubbed;
+  }
+  return changed ? result : obj;
+}
+
 function scrubDict(obj: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -115,7 +249,7 @@ function scrubDict(obj: Record<string, unknown>): Record<string, unknown> {
 
 function scrubList(arr: unknown[]): unknown[] {
   return arr.map((item) => {
-    if (typeof item === "string") return scrubStringValue(item);
+    if (typeof item === "string") return scrubText(item);
     if (Array.isArray(item)) return scrubList(item);
     if (typeof item === "object" && item !== null) {
       return scrubDict(item as Record<string, unknown>);
@@ -128,7 +262,7 @@ function scrubAny(key: string, value: unknown): unknown {
   if (isSensitiveKey(key) && typeof value !== "object" && !Array.isArray(value)) {
     return SCRUB_REPLACEMENT;
   }
-  if (typeof value === "string") return scrubStringValue(value);
+  if (typeof value === "string") return scrubText(value);
   if (Array.isArray(value)) return scrubList(value);
   if (typeof value === "object" && value !== null) {
     return scrubDict(value as Record<string, unknown>);
@@ -163,14 +297,18 @@ export class ScrubbingSpanProcessor implements SpanProcessor {
     const original: SetAttributeFn = span.setAttribute.bind(span);
 
     const patched = (key: string, value: AttributeValue): Span => {
+      let scrubbed: AttributeValue;
       try {
-        return original(key, scrubValue(key, value));
+        scrubbed = scrubValue(key, value);
+      } catch (e) {
+        // Fail closed: a value that can't be scrubbed is never recorded as it was.
+        NetraLogger.debug(`ScrubbingSpanProcessor: error scrubbing key=${key}`, e);
+        scrubbed = SCRUB_REPLACEMENT;
+      }
+      try {
+        return original(key, scrubbed);
       } catch {
-        try {
-          return original(key, value);
-        } catch {
-          return span;
-        }
+        return span;
       }
     };
 

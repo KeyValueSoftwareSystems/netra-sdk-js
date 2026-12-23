@@ -14,6 +14,10 @@ const DEFAULT_ATTRIBUTE_MAX_SIZE = 30000;
 // Separator `JSON.stringify` puts between array items; used when arrays are assembled from pre-encoded items.
 export const JSON_ITEM_SEPARATOR = ",";
 
+// A data URL's header (`data:<mime>;base64,`) is short; only this many leading
+// characters are scanned for its comma so a large non-data-URL string is not walked.
+const MAX_DATA_URL_HEADER_LEN = 256;
+
 /** The attribute length limit content capture budgets against. */
 export function attributeMaxSize(): number {
   const size = Config.SPAN_ATTRIBUTE_MAX_SIZE;
@@ -79,4 +83,79 @@ export function encodeEntryWithin<T extends { content: string }>(
     const keep = Math.floor((content.length * contentBudget) / encodedContentLen);
     content = sliceText(content, Math.min(keep, content.length - 1));
   }
+}
+
+/** Characters of string content one copy may still keep, shared across the whole walk. */
+export class CharBudget {
+  constructor(public remaining: number) {}
+
+  /** Return as much of `text` as the budget still allows, and charge it. */
+  take(text: string): string {
+    const kept = sliceText(text, this.remaining);
+    this.remaining -= kept.length;
+    return kept;
+  }
+}
+
+/**
+ * Return a short placeholder if `value` is a base64 data URL, else undefined.
+ * `data:image/png;base64,...` becomes `[image]`; any other media type becomes `[file]`.
+ */
+function dataUrlPlaceholder(value: string): string | undefined {
+  if (!value.startsWith("data:")) return undefined;
+  const headerEnd = value.slice(0, MAX_DATA_URL_HEADER_LEN).indexOf(",");
+  if (headerEnd === -1 || !value.slice(0, headerEnd).endsWith(";base64")) {
+    return undefined;
+  }
+  return value.startsWith("data:image/") ? "[image]" : "[file]";
+}
+
+/**
+ * Copy `value` with every base64 data URL replaced by a short placeholder.
+ *
+ * Image parts usually carry their bytes as base64 data URLs; serialising those
+ * in full only for the attribute length limit to cut them leaves unreadable
+ * base64 on the span. When a `budget` is given, all the strings in the copy
+ * together keep at most that many characters, and array items past the point
+ * it runs out are left out, so serialising the copy never encodes more text
+ * than the attribute could hold, however the content is split into parts.
+ * The caller's objects are never mutated.
+ */
+export function withoutInlineData(
+  value: unknown,
+  budget?: CharBudget,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (typeof value === "string") {
+    const placeholder = dataUrlPlaceholder(value);
+    if (placeholder !== undefined) {
+      if (budget) budget.remaining -= placeholder.length;
+      return placeholder;
+    }
+    return budget ? budget.take(value) : value;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
+
+  let copy: unknown = value;
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    for (const item of value) {
+      if (budget && budget.remaining <= 0) break;
+      items.push(withoutInlineData(item, budget, seen));
+    }
+    copy = items;
+  } else if (isPlainObject(value)) {
+    copy = Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, withoutInlineData(item, budget, seen)]),
+    );
+  }
+  seen.delete(value);
+  return copy;
+}
+
+function isPlainObject(value: object): value is Record<string, unknown> {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }

@@ -18,6 +18,7 @@ import {
   wrapPromise,
   wrapResponse,
 } from "../../utils/response-handler";
+import { mergeToolCallDeltas } from "../message-builder";
 import { setRequestAttributes, setResponseAttributes } from "./utils";
 import { OpenAIRequestType, StreamResponse, WrapperFn } from "./types";
 
@@ -104,13 +105,19 @@ abstract class BaseStreamHandler {
         const index = Number(choice.index ?? 0);
         this.ensureChoice(index);
         const delta = (choice.delta ?? {}) as Record<string, unknown>;
-        if (delta.content) {
+        if (delta.content || delta.tool_calls || delta.refusal) {
           const entry = this.completeResponse.choices[index];
           if (!entry.message) {
             entry.message = { role: "assistant", content: "" };
           }
           const msg = entry.message as Record<string, unknown>;
-          msg.content = String(msg.content ?? "") + String(delta.content);
+          if (delta.content) {
+            msg.content = String(msg.content ?? "") + String(delta.content);
+          }
+          if (delta.refusal) {
+            msg.refusal = String(msg.refusal ?? "") + String(delta.refusal);
+          }
+          mergeToolCallDeltas(msg, delta.tool_calls);
         }
         if (choice.finish_reason) {
           this.completeResponse.choices[index].finish_reason =
@@ -123,27 +130,57 @@ abstract class BaseStreamHandler {
       this.completeResponse.usage = chunkDict.usage;
     }
 
-    // Responses API: final response object arrives in a chunk
+    // Responses API: final response object arrives in a chunk. An incomplete response
+    // (e.g. cut at max_output_tokens) still carries the output produced so far.
     const responseChunk = chunkDict.response as
       | Record<string, unknown>
       | undefined;
-    if (responseChunk?.status === "completed") {
+    if (responseChunk?.model) {
+      this.completeResponse.model = String(responseChunk.model);
+    }
+    if (responseChunk?.id) {
+      this.completeResponse.id = String(responseChunk.id);
+    }
+    if (
+      responseChunk?.status === "completed" ||
+      responseChunk?.status === "incomplete"
+    ) {
       const outputs = (responseChunk.output ?? []) as Array<
         Record<string, unknown>
       >;
       for (const out of outputs) {
+        if (out.type === "function_call" || out.type === "custom_tool_call") {
+          const args = out.type === "custom_tool_call" ? out.input : out.arguments;
+          this.completeResponse.choices.push({
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [
+                {
+                  id: out.call_id,
+                  type: "function",
+                  function: { name: out.name, arguments: args },
+                },
+              ],
+            },
+          });
+          continue;
+        }
         const content = out.content as
           | Array<Record<string, unknown>>
           | undefined;
         if (Array.isArray(content)) {
           for (const item of content) {
             this.completeResponse.choices.push({
-              message: { role: "assistant", content: String(item.text ?? "") },
+              message: { role: "assistant", content: String(item.text ?? item.refusal ?? "") },
             });
           }
         }
       }
       this.completeResponse.usage = responseChunk.usage ?? {};
+      if (responseChunk.incomplete_details) {
+        this.completeResponse.incomplete_details = responseChunk.incomplete_details;
+      }
     }
 
     this.span.addEvent("llm.content.completion.chunk");
