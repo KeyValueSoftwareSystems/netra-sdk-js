@@ -4,7 +4,7 @@
 
 import { Config } from "../../config";
 import { NetraLogger } from "../../netraLogger";
-import { NetraHttpClient } from "../http-client";
+import { HttpResponse, NetraHttpClient } from "../http-client";
 import { EntryStatus, EvaluationScore, RunStatus } from "./models";
 
 export class EvaluationHttpClient extends NetraHttpClient {
@@ -57,14 +57,14 @@ export class EvaluationHttpClient extends NetraHttpClient {
   }
 
   /**
-   * Create an empty dataset and return backend data
+   * Create an empty dataset and return backend data, or null on failure
    */
-  async createDataset(name: string, tags?: string[]): Promise<any> {
+  async createDataset(name: string, tags?: string[]): Promise<Record<string, any> | null> {
     if (!this.isInitialized()) {
       NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot create dataset",
       );
-      return { success: false };
+      return null;
     }
 
     const payload = {
@@ -73,38 +73,59 @@ export class EvaluationHttpClient extends NetraHttpClient {
     };
 
     const response = await this.post("/evaluations/dataset", payload);
-    
-    if (!response.ok) {
-      return { success: false };
-    }
-
-    return this.extractData(response, { success: false });
+    return this.extractCreatedRecord(response, "Failed to create dataset");
   }
 
   /**
-   * Add a single item to an existing dataset
+   * Add a single item to an existing dataset and return backend data, or null on failure
    */
   async addDatasetItem(
     datasetId: string,
     itemPayload: Record<string, any>,
-  ): Promise<any> {
+  ): Promise<Record<string, any> | null> {
     if (!this.isInitialized()) {
       NetraLogger.notice("error",
         `netra.evaluation: Evaluation client is not initialized; cannot add item to dataset '${datasetId}'`,
       );
-      return { success: false };
+      return null;
     }
 
     const response = await this.post(
       this.path`/evaluations/dataset/${datasetId}/items`,
       itemPayload,
     );
+    return this.extractCreatedRecord(
+      response,
+      `Failed to add item to dataset '${datasetId}'`,
+    );
+  }
 
+  /**
+   * Return the record in the response's `data`, or null (and log) when the
+   * request failed or `data` is missing or empty
+   */
+  private extractCreatedRecord(
+    response: HttpResponse,
+    failureMessage: string,
+  ): Record<string, any> | null {
     if (!response.ok) {
-      return { success: false };
+      // Status 0 means no usable response, which the base client already logged.
+      if (response.status !== 0) {
+        const reason =
+          response.data?.error?.message ?? `HTTP ${response.status}`;
+        NetraLogger.notice("error", `netra.evaluation: ${failureMessage}: ${reason}`);
+      }
+      return null;
     }
 
-    return this.extractData(response, { success: false });
+    const record = response.data?.data;
+    if (!record || typeof record !== "object" || Object.keys(record).length === 0) {
+      NetraLogger.notice("error",
+        `netra.evaluation: ${failureMessage}: response has no data`,
+      );
+      return null;
+    }
+    return record;
   }
 
   /**

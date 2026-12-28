@@ -45,10 +45,10 @@ export class Evaluation {
   }
 
   /**
-   * Create an empty dataset and return its id on success, else null
+   * Create an empty dataset
    * @param name The name of the dataset
    * @param tags Optional list of tags to associate with the dataset
-   * @returns A backend JSON response containing dataset info (id, name, tags, etc.) on success
+   * @returns The created dataset (id, name, tags, etc.), or null on failure
    */
   async createDataset(
     name: string,
@@ -85,7 +85,7 @@ export class Evaluation {
    * Add a single item to an existing dataset
    * @param datasetId The id of the dataset to which the item will be added
    * @param item The dataset item to add
-   * @returns A backend JSON response containing dataset item info (id, input, expectedOutput, etc.) on success
+   * @returns The created dataset item (id, input, expectedOutput, etc.), or null on failure
    */
   async addDatasetItem(
     datasetId: string,
@@ -102,6 +102,10 @@ export class Evaluation {
       datasetId,
       toDatasetItemPayload(item),
     );
+
+    if (!response) {
+      return null;
+    }
 
     return {
       datasetId: response.datasetId ?? "",
