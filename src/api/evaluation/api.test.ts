@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Config } from "../../config";
+import { NetraLogger } from "../../netraLogger";
 import { Evaluation } from "./api";
 import { EvaluationHttpClient } from "./client";
 import { buildItemPayload } from "./utils";
@@ -178,6 +179,156 @@ describe("Evaluation dataset item name and tags", () => {
       expect(first.name).toBeUndefined();
       expect(first.tags).toEqual(["a"]);
       expect(second.tags).toEqual([]);
+    });
+  });
+});
+
+describe("Evaluation dataset writes", () => {
+  const dataset = {
+    id: "dataset-1",
+    name: "Refunds",
+    tags: ["billing"],
+    projectId: "project-1",
+    organizationId: "org-1",
+    createdBy: "user-1",
+    updatedBy: "user-1",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-02T00:00:00.000Z",
+    deletedAt: null,
+  };
+  const item = {
+    id: "item-1",
+    datasetId: "dataset-1",
+    projectId: "project-1",
+    organizationId: "org-1",
+    source: "sdk",
+    sourceId: null,
+    input: "hi",
+    expectedOutput: "ok",
+    isActive: true,
+    tags: ["billing"],
+    metadata: { cost: 1 },
+    createdBy: "user-1",
+    updatedBy: "user-1",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-02T00:00:00.000Z",
+    deletedAt: null,
+  };
+
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let logNotice: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.stubEnv("NETRA_OTLP_ENDPOINT", "https://netra.test");
+    vi.stubEnv("NETRA_EVALUATION_TIMEOUT", "10");
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    logNotice = vi.spyOn(NetraLogger, "notice").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  const respondWith = (status: number, body: unknown) =>
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(body), { status }));
+
+  describe.each([
+    {
+      method: "createDataset",
+      call: () => new Evaluation(new Config()).createDataset("Refunds", ["billing"]),
+      created: dataset,
+      failure: "Failed to create dataset",
+    },
+    {
+      method: "addDatasetItem",
+      call: () => new Evaluation(new Config()).addDatasetItem("dataset-1", { input: "hi" }),
+      created: item,
+      failure: "Failed to add item to dataset 'dataset-1'",
+    },
+  ])("$method", ({ call, created, failure }) => {
+    it("returns the created record on success", async () => {
+      respondWith(201, { success: true, data: created });
+
+      expect(await call()).toEqual(created);
+      expect(logNotice).not.toHaveBeenCalled();
+    });
+
+    it("returns null and logs the backend message on an HTTP error", async () => {
+      respondWith(400, { success: false, data: null, error: { code: 400, message: "Bad name" } });
+
+      expect(await call()).toBeNull();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith("error", `netra.evaluation: ${failure}: Bad name`);
+    });
+
+    it("returns null and logs the status on an HTTP error without a message", async () => {
+      respondWith(502, {});
+
+      expect(await call()).toBeNull();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith("error", `netra.evaluation: ${failure}: HTTP 502`);
+    });
+
+    it("returns null and logs once on a network error", async () => {
+      const networkError = new TypeError("fetch failed");
+      fetchMock.mockRejectedValue(networkError);
+
+      expect(await call()).toBeNull();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        expect.stringMatching(/^netra: POST .* failed:$/),
+        networkError,
+      );
+    });
+
+    it("returns null and logs once on a timeout", async () => {
+      vi.useFakeTimers();
+      fetchMock.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+          }),
+      );
+
+      const result = call();
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(await result).toBeNull();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        expect.stringMatching(/^netra: POST .* failed:$/),
+        expect.objectContaining({ name: "AbortError" }),
+      );
+    });
+
+    it("returns null, logs and sends nothing when the client is not initialized", async () => {
+      vi.stubEnv("NETRA_OTLP_ENDPOINT", "");
+
+      expect(await call()).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        expect.stringContaining("Evaluation client is not initialized"),
+      );
+    });
+
+    it.each([
+      ["no data key", { success: true }],
+      ["an empty body", {}],
+      ["a null body", null],
+      ["null data", { success: true, data: null }],
+      ["empty object data", { success: true, data: {} }],
+      ["empty array data", { success: true, data: [] }],
+    ])("returns null and logs on a successful status with %s", async (_case, body) => {
+      respondWith(200, body);
+
+      expect(await call()).toBeNull();
+      expect(logNotice).toHaveBeenCalledExactlyOnceWith(
+        "error",
+        `netra.evaluation: ${failure}: response has no data`,
+      );
     });
   });
 });
