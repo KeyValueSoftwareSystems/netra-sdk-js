@@ -34,20 +34,70 @@ function isUsageAttribute(key: string): boolean {
   );
 }
 
+const INSTRUMENT_NAMES: ReadonlySet<string> = new Set(
+  Object.values(NetraInstruments)
+    .filter((member) => member !== NetraInstruments.ALL)
+    .map(canonicalInstrumentName),
+);
+const ALL_INSTRUMENTS_NAME = canonicalInstrumentName(NetraInstruments.ALL);
+
+function describeForNotice(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  return value === null ? "null" : typeof value;
+}
+
 /**
  * Canonical names of the cost-excluded instrumentations. `ALL` expands to
  * every instrumentation, the same way `blockInstruments` treats it.
+ *
+ * Never throws, because this option must not break `Netra.init()`. The input is
+ * `unknown` because JavaScript callers can pass anything: every iterable but a
+ * string is accepted, and members that are not instruments are skipped. Both
+ * mistakes are reported with one notice.
  */
-function resolveCostExcludedNames(
-  costExcludedInstruments: ReadonlySet<NetraInstruments> | undefined,
-): ReadonlySet<string> {
-  if (!costExcludedInstruments || costExcludedInstruments.size === 0) {
+export function resolveCostExcludedNames(costExcludedInstruments: unknown): ReadonlySet<string> {
+  if (costExcludedInstruments === undefined || costExcludedInstruments === null) {
     return new Set();
   }
-  const instruments = costExcludedInstruments.has(NetraInstruments.ALL)
-    ? Object.values(NetraInstruments).filter((member) => member !== NetraInstruments.ALL)
-    : [...costExcludedInstruments];
-  return new Set(instruments.map((member) => canonicalInstrumentName(member)));
+
+  let members: unknown[] | null = null;
+  // A string is iterable, but only as single characters.
+  if (typeof costExcludedInstruments !== "string") {
+    try {
+      members = [...(costExcludedInstruments as Iterable<unknown>)];
+    } catch {
+      // Not iterable: reported below.
+    }
+  }
+  if (members === null) {
+    NetraLogger.notice(
+      "warn",
+      `costExcludedInstruments must be a Set of NetraInstruments, got ${describeForNotice(costExcludedInstruments)}. ` +
+        "No instrumentation is excluded from cost.",
+    );
+    return new Set();
+  }
+
+  const names = new Set<string>();
+  const unknownMembers: unknown[] = [];
+  for (const member of members) {
+    const name = typeof member === "string" ? canonicalInstrumentName(member) : null;
+    if (name === ALL_INSTRUMENTS_NAME) {
+      INSTRUMENT_NAMES.forEach((instrument) => names.add(instrument));
+    } else if (name !== null && INSTRUMENT_NAMES.has(name)) {
+      names.add(name);
+    } else {
+      unknownMembers.push(member);
+    }
+  }
+  if (unknownMembers.length > 0) {
+    NetraLogger.notice(
+      "warn",
+      "costExcludedInstruments contains values that are not NetraInstruments members; ignoring them: " +
+        `${unknownMembers.map(describeForNotice).join(", ")}.`,
+    );
+  }
+  return names;
 }
 
 // Scope packages whose canonical name differs from their instrument's.
@@ -56,14 +106,23 @@ const INSTRUMENT_BY_SCOPE_PACKAGE: Readonly<Record<string, NetraInstruments>> = 
   "together-ai": NetraInstruments.TOGETHER,
 };
 
+// `@anthropic-ai/sdk` >= 0.134.0 emits its own span per API call, usage included,
+// next to the one from Netra's instrumentation. Its clients for other platforms
+// append `.<platform>` to the scope.
+const ANTHROPIC_SDK_SCOPE = "com.anthropic.sdk.typescript";
+
 /**
  * Canonical name of the instrumentation that emitted a span with this scope,
  * or `null` when the scope is not an instrumentation library's. Decorators
  * name their tracer after the function and `Netra.startSpan` after the
  * caller's `moduleName`, so an unprefixed scope such as `"openai"` is a user
- * span, never the OpenAI instrumentation.
+ * span, never the OpenAI instrumentation. The exception is a provider SDK that
+ * emits its own spans: they count as that provider's instrumentation.
  */
 function costInstrumentNameForScope(scopeName: string): string | null {
+  if (scopeName === ANTHROPIC_SDK_SCOPE || scopeName.startsWith(`${ANTHROPIC_SDK_SCOPE}.`)) {
+    return canonicalInstrumentName(NetraInstruments.ANTHROPIC);
+  }
   const prefix = INSTRUMENTATION_PREFIXES.find((candidate) => scopeName.startsWith(candidate));
   if (prefix === undefined) {
     return null;
@@ -120,15 +179,12 @@ const ALLOWED_INSTRUMENTATION_NAMES = new Set([
 ]);
 
 export class InstrumentationSpanProcessor implements SpanProcessor {
-  private readonly costExcludedNames: ReadonlySet<string>;
-
   /**
-   * @param costExcludedInstruments Instrumentations whose spans are exported
-   *   without usage attributes. Omitted or empty excludes nothing.
+   * @param costExcludedNames Names from `resolveCostExcludedNames` whose spans
+   *   are exported without usage attributes. Read on every span start, so the
+   *   owner of the set can change it later. Omitted or empty excludes nothing.
    */
-  constructor(costExcludedInstruments?: ReadonlySet<NetraInstruments>) {
-    this.costExcludedNames = resolveCostExcludedNames(costExcludedInstruments);
-  }
+  constructor(private readonly costExcludedNames: ReadonlySet<string> = new Set()) {}
 
   private detectRawInstrumentationName(span: Span): string | null {
     try {
@@ -198,6 +254,13 @@ export class InstrumentationSpanProcessor implements SpanProcessor {
    * OTel's `setAttributes` loops over `setAttribute`, so it is covered too.
    */
   private dropUsageAttributes(span: Span): void {
+    // Installed before the deletes below: if a later OTel makes `attributes`
+    // read-only, those throw, and usage written from here on must still be dropped.
+    const original: SetAttributeFn = span.setAttribute.bind(span);
+    const dropping = (key: string, value: AttributeValue): Span =>
+      isUsageAttribute(key) ? span : original(key, value);
+    (span as { setAttribute: SetAttributeFn }).setAttribute = dropping;
+
     // Attributes passed to startSpan are written in the Span constructor,
     // before onStart; the SDK span keeps them on a mutable `attributes` object.
     const existing = (span as Partial<Pick<ReadableSpan, "attributes">>).attributes;
@@ -207,11 +270,6 @@ export class InstrumentationSpanProcessor implements SpanProcessor {
         delete mutable[key];
       }
     }
-
-    const original: SetAttributeFn = span.setAttribute.bind(span);
-    const dropping = (key: string, value: AttributeValue): Span =>
-      isUsageAttribute(key) ? span : original(key, value);
-    (span as { setAttribute: SetAttributeFn }).setAttribute = dropping;
   }
 
   onEnd(_span: ReadableSpan): void {}

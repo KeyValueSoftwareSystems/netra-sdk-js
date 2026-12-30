@@ -1,14 +1,15 @@
-import { Attributes } from "@opentelemetry/api";
+import { Attributes, Span } from "@opentelemetry/api";
 import { ExportResult, ExportResultCode } from "@opentelemetry/core";
 import {
   BasicTracerProvider,
   ReadableSpan,
   SimpleSpanProcessor,
   SpanExporter,
+  SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
 import { describe, expect, it } from "vitest";
 import { NetraInstruments } from "../config";
-import { InstrumentationSpanProcessor } from "./instrumentation-span-processor";
+import { InstrumentationSpanProcessor, resolveCostExcludedNames } from "./instrumentation-span-processor";
 import { SpanIOProcessor } from "./span-io-processor";
 
 const OPENAI_SCOPE = "netra.instrumentation.openai";
@@ -69,6 +70,21 @@ class SnapshotExporter implements SpanExporter {
   }
 }
 
+/** Makes each span refuse attribute deletes, as a later OTel with read-only attributes would. */
+class UndeletableAttributesProcessor implements SpanProcessor {
+  onStart(span: Span): void {
+    const sdkSpan = span as unknown as { attributes: Attributes };
+    sdkSpan.attributes = new Proxy(sdkSpan.attributes, { deleteProperty: () => false });
+  }
+  onEnd(): void {}
+  shutdown(): Promise<void> {
+    return Promise.resolve();
+  }
+  forceFlush(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
 /**
  * Mirrors production order: Traceloop registers the exporting processor before
  * Netra adds its own, and the SpanIO wrapper is registered before the
@@ -82,7 +98,7 @@ function buildProvider(
     spanProcessors: [
       new SimpleSpanProcessor(exporter),
       new SpanIOProcessor(),
-      new InstrumentationSpanProcessor(costExcludedInstruments),
+      new InstrumentationSpanProcessor(resolveCostExcludedNames(costExcludedInstruments)),
     ],
   });
 }
@@ -208,7 +224,7 @@ describe("InstrumentationSpanProcessor cost exclusion", () => {
   // The scope each NetraInstruments member's instrumentation emits spans under,
   // read from the Netra instrumentors and the installed Traceloop/OTel packages.
   // Prisma is left out: its tracer name carries no instrumentation prefix.
-  it.each([
+  const SCOPE_BY_INSTRUMENT: [string, NetraInstruments][] = [
     ["netra.instrumentation.openai", NetraInstruments.OPENAI],
     ["netra.instrumentation.google_genai", NetraInstruments.GOOGLE_GENAI],
     ["netra.instrumentation.google_generative_ai", NetraInstruments.GOOGLE_GENERATIVE_AI],
@@ -217,6 +233,7 @@ describe("InstrumentationSpanProcessor cost exclusion", () => {
     ["@traceloop/instrumentation-vertexai", NetraInstruments.VERTEX_AI],
     ["@traceloop/instrumentation-together-ai", NetraInstruments.TOGETHER],
     ["netra.instrumentation.anthropic", NetraInstruments.ANTHROPIC],
+    ["netra.instrumentation.typesafe", NetraInstruments.TYPESAFE],
     ["@traceloop/instrumentation-langchain", NetraInstruments.LANGCHAIN],
     ["netra.instrumentation.langgraph", NetraInstruments.LANGGRAPH],
     ["@traceloop/instrumentation-llamaindex", NetraInstruments.LLAMA_INDEX],
@@ -227,12 +244,67 @@ describe("InstrumentationSpanProcessor cost exclusion", () => {
     ["@opentelemetry/instrumentation-http", NetraInstruments.HTTP],
     ["netra.instrumentation.typeorm", NetraInstruments.TYPEORM],
     ["@opentelemetry/instrumentation-express", NetraInstruments.EXPRESS],
-  ])("strips usage from a %s span when %s is excluded by name or via ALL", (scope, instrument) => {
+  ];
+
+  it("lists a scope for every instrument except ALL and PRISMA", () => {
+    const listed = SCOPE_BY_INSTRUMENT.map(([, instrument]) => instrument);
+    const expected = Object.values(NetraInstruments).filter(
+      (member) => member !== NetraInstruments.ALL && member !== NetraInstruments.PRISMA,
+    );
+
+    expect(listed.sort()).toEqual(expected.sort());
+  });
+
+  it.each(SCOPE_BY_INSTRUMENT)("strips usage from a %s span when %s is excluded by name or via ALL", (scope, instrument) => {
     const exporter = new SnapshotExporter();
     emitSpan(buildProvider(exporter, new Set([instrument])), scope, { setLater: USAGE_ATTRIBUTES });
     emitSpan(buildProvider(exporter, new Set([NetraInstruments.ALL])), scope, { setLater: USAGE_ATTRIBUTES });
 
     expect(exporter.exported.map(usageKeysPresent)).toEqual([[], []]);
+  });
+
+  // `@anthropic-ai/sdk` emits its own spans; its clients for other platforms append a suffix.
+  it.each([
+    ["com.anthropic.sdk.typescript", NetraInstruments.ANTHROPIC],
+    ["com.anthropic.sdk.typescript", NetraInstruments.ALL],
+    ["com.anthropic.sdk.typescript.bedrock", NetraInstruments.ANTHROPIC],
+  ])("strips usage from the Anthropic SDK's own %s span when %s is excluded", (scope, instrument) => {
+    const exporter = new SnapshotExporter();
+    emitSpan(buildProvider(exporter, new Set([instrument])), scope, {
+      setLater: { ...USAGE_ATTRIBUTES, ...KEPT_ATTRIBUTES },
+    });
+
+    const attributes = onlyExported(exporter);
+    expect(usageKeysPresent(attributes)).toEqual([]);
+    expect(attributes["gen_ai.request.model"]).toBe(KEPT_ATTRIBUTES["gen_ai.request.model"]);
+  });
+
+  it("keeps usage on the Anthropic SDK's own span when only another instrument is excluded", () => {
+    const exporter = new SnapshotExporter();
+    emitSpan(buildProvider(exporter, new Set([NetraInstruments.OPENAI])), "com.anthropic.sdk.typescript", {
+      setLater: USAGE_ATTRIBUTES,
+    });
+
+    expect(onlyExported(exporter)).toMatchObject(USAGE_AFTER_SPAN_IO);
+  });
+
+  it("strips usage written after start when the span's attributes cannot be deleted", () => {
+    const exporter = new SnapshotExporter();
+    const provider = new BasicTracerProvider({
+      spanProcessors: [
+        new SimpleSpanProcessor(exporter),
+        new UndeletableAttributesProcessor(),
+        new InstrumentationSpanProcessor(resolveCostExcludedNames(new Set([NetraInstruments.OPENAI]))),
+      ],
+    });
+    emitSpan(provider, OPENAI_SCOPE, {
+      atCreation: { "gen_ai.usage.prompt_tokens": 1 },
+      setLater: { "gen_ai.usage.completion_tokens": 30, "netra.usage": CUSTOM_USAGE },
+    });
+
+    const attributes = onlyExported(exporter);
+    expect(attributes).not.toHaveProperty(["gen_ai.usage.completion_tokens"]);
+    expect(attributes).not.toHaveProperty(["netra.usage"]);
   });
 
   // Decorators name their tracer after the function (`@task async openai()` has

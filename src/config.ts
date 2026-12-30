@@ -70,7 +70,8 @@ export enum NetraInstruments {
   /**
    * Sentinel value: when included in `instruments` or `rootInstruments`,
    * restores the legacy behaviour where every available instrumentation is
-   * enabled automatically (no curated default list is applied).
+   * enabled automatically (no curated default list is applied). In
+   * `costExcludedInstruments`, it excludes every instrumentation from cost.
    */
   ALL = "__all__",
 
