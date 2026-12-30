@@ -202,12 +202,14 @@ export class SimulationHttpClient {
 
     /**
      * Send a conversation turn to the backend and get the next response.
+     * `output` holds optional structured fields stored on agentResponse next to `message`.
      */
     async triggerConversation(
         message: string,
         turnId: string,
         sessionId: string,
         traceId: string,
+        output?: Record<string, unknown>,
     ): Promise<ConversationResponse | null> {
         if (!this.client) {
             NetraLogger.notice("error", `${LOG_PREFIX}: Client not initialized`);
@@ -218,7 +220,7 @@ export class SimulationHttpClient {
             const url = "/evaluations/turn/agent-response";
             const payload = {
                 turnId,
-                agentResponse: { message },
+                agentResponse: { ...(output ?? {}), message },
                 sessionId,
                 traceId,
             };

@@ -1,6 +1,7 @@
 import { Span } from "@opentelemetry/api";
 import type { ChainValues } from "@langchain/core/utils/types";
 import { SpanAttributes } from "../span-attributes";
+import { isTraceContentEnabled, writePromptAttributes } from "../utils";
 
 export const NetraLanggraphAttributes = {
   spanType: "netra.span.type",
@@ -17,10 +18,13 @@ const metadataFilter = (key: string) => {
   return !key.startsWith("__");
 };
 
+// Entity input/output carries graph, node and tool data, so it is recorded only when content tracing is on.
+
 export function setGraphInputAttributes(
   span: Span,
   inputs: Record<string, any>,
 ): void {
+  if (!isTraceContentEnabled()) return;
   span.setAttribute(
     NetraLanggraphAttributes.entityInput,
     JSON.stringify({ inputs }),
@@ -31,6 +35,7 @@ export function setGraphOutputAttributes(
   span: Span,
   outputs: Record<string, any>,
 ): void {
+  if (!isTraceContentEnabled()) return;
   span.setAttribute(
     NetraLanggraphAttributes.entityOutput,
     JSON.stringify({ outputs }),
@@ -58,6 +63,7 @@ export function setChainInputAttributes(
   tags?: string[],
   metadata?: Record<string, unknown>,
 ): void {
+  if (!isTraceContentEnabled()) return;
   const entityInputs: Record<string, any> = { inputs };
 
   if (tags) {
@@ -92,6 +98,7 @@ export function setChainOutputAttributes(
   outputs: ChainValues,
   tags?: string[],
 ): void {
+  if (!isTraceContentEnabled()) return;
   const entityOutputs: Record<string, any> = { outputs };
   if (tags) {
     const filteredTags = tags.filter(tagFilter);
@@ -114,6 +121,7 @@ export function setToolAttributes(
   tags?: string[],
 ): void {
   span.setAttribute(NetraLanggraphAttributes.spanType, "TOOL");
+  if (!isTraceContentEnabled()) return;
   const filteredTags = tags?.filter(tagFilter) ?? [];
   const filteredMetadata: Record<string, any> = {};
 
@@ -167,17 +175,12 @@ function setLlmPrompts(span: Span, prompts: string[]): void {
   const seperator = ":";
   const roleMap: Record<string, string> = { human: "user" };
 
-  prompts.forEach((prompt, index) => {
+  const messages = prompts.map((prompt) => {
     const [role, ...rest] = prompt.split(seperator);
-    const content = rest.join(seperator);
-
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.role`,
-      roleMap[role.toLowerCase()] ?? role,
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.content`,
-      content,
-    );
+    return {
+      role: roleMap[role.toLowerCase()] ?? role,
+      content: rest.join(seperator),
+    };
   });
+  writePromptAttributes(span, messages);
 }

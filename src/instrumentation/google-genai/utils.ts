@@ -14,6 +14,7 @@
 import { Span } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
 import { safeStringify } from "../../utils/serialization";
+import { toolCallEntry, toolResultEntry } from "../message-builder";
 import { SpanAttributes } from "../span-attributes";
 import {
   TracedMessage,
@@ -155,10 +156,7 @@ function buildGoogleInputMessages(
     for (const turn of history) {
       const role = normalizeRole(String(turn.role ?? "user"));
       const parts = turn.parts as unknown[] | undefined;
-      if (Array.isArray(parts)) {
-        const text = extractTextFromParts(parts);
-        if (text) messages.push({ role, content: text });
-      }
+      if (Array.isArray(parts)) messages.push(...partEntries(role, parts));
     }
   }
 
@@ -177,13 +175,13 @@ function buildGoogleInputMessages(
       } else if (isDict(item) && item.role && Array.isArray(item.parts)) {
         // Content object: { role, parts }
         const role = normalizeRole(String(item.role));
-        const text = extractTextFromParts(item.parts as unknown[]);
-        if (text) messages.push({ role, content: text });
+        messages.push(...partEntries(role, item.parts as unknown[]));
       } else if (isDict(item) && item.text !== undefined) {
         // Bare Part with text
         messages.push({ role: "user", content: String(item.text) });
       } else {
-        messages.push({
+        // Bare Part: a function call or response becomes a tool entry
+        messages.push(toolPartEntry(item) ?? {
           role: "user",
           content: safeStringify(item),
         });
@@ -192,13 +190,13 @@ function buildGoogleInputMessages(
   } else if (isDict(contents) && Array.isArray((contents as any).parts)) {
     // Single Content object
     const role = normalizeRole(String((contents as any).role ?? "user"));
-    const text = extractTextFromParts((contents as any).parts as unknown[]);
-    if (text) messages.push({ role, content: text });
+    messages.push(...partEntries(role, (contents as any).parts as unknown[]));
   } else if (isDict(contents) && (contents as any).text !== undefined) {
     // Single Part object with text
     messages.push({ role: "user", content: String((contents as any).text) });
   } else {
-    messages.push({
+    // Bare Part: a function call or response becomes a tool entry
+    messages.push(toolPartEntry(contents) ?? {
       role: "user",
       content: safeStringify(contents),
     });
@@ -215,18 +213,33 @@ function normalizeRole(role: string): string {
 function extractTextFromParts(parts: unknown[]): string {
   const texts: string[] = [];
   for (const part of parts) {
-    if (!isDict(part)) continue;
-    if (typeof part.text === "string") {
-      texts.push(part.text);
-    } else if (part.functionCall) {
-      texts.push(safeStringify(part.functionCall));
-    } else if (part.functionResponse) {
-      texts.push(
-        safeStringify(part.functionResponse),
-      );
-    }
+    if (isDict(part) && typeof part.text === "string") texts.push(part.text);
   }
   return texts.join("");
+}
+
+/**
+ * Entries for a Content's parts: their text joined as one `role` entry, then a
+ * tool call or tool result entry per function call or function response part.
+ */
+function partEntries(role: string, parts: unknown[]): TracedMessage[] {
+  const entries: TracedMessage[] = [];
+  const text = extractTextFromParts(parts);
+  if (text) entries.push({ role, content: text });
+  for (const part of parts) {
+    const entry = toolPartEntry(part);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+/** The tool call entry of a function call part or tool result entry of a function response part. */
+function toolPartEntry(part: unknown): TracedMessage | undefined {
+  if (!isDict(part)) return undefined;
+  const { functionCall: call, functionResponse: result } = part;
+  if (isDict(call)) return toolCallEntry(call.name, call.args, call.id);
+  if (isDict(result)) return toolResultEntry(result.response, result.id);
+  return undefined;
 }
 
 /**
@@ -397,12 +410,7 @@ function buildGoogleOutputMessages(
     | undefined;
   if (Array.isArray(functionCalls)) {
     for (const fc of functionCalls) {
-      messages.push({
-        role: "tool",
-        content: safeStringify(
-          { name: fc.name, arguments: fc.args },
-        ),
-      });
+      messages.push(toolCallEntry(fc.name, fc.args, fc.id));
     }
   }
 
@@ -423,12 +431,7 @@ function buildGoogleOutputMessages(
           }
           if (part.functionCall && isDict(part.functionCall)) {
             const fc = part.functionCall as Record<string, unknown>;
-            messages.push({
-              role: "tool",
-              content: safeStringify(
-                { name: fc.name, arguments: fc.args },
-              ),
-            });
+            messages.push(toolCallEntry(fc.name, fc.args, fc.id));
           }
         }
       }

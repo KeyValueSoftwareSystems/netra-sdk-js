@@ -6,6 +6,18 @@ import { propagation, context as otelContext } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
 import { DatasetRecord, EvaluatorConfig, ItemContext } from "./models";
 
+const SCENARIO_NAME_KEY = "scenarioName";
+
+export function withScenarioName(
+    metadata: Record<string, any> | undefined,
+    name: unknown,
+): Record<string, any> | undefined {
+    if (typeof name !== "string" || !name || metadata?.[SCENARIO_NAME_KEY]) {
+        return metadata;
+    }
+    return { ...(metadata ?? {}), [SCENARIO_NAME_KEY]: name };
+}
+
 /**
  * Get the session ID from the OpenTelemetry baggage
  */
