@@ -38,6 +38,7 @@ import { openaiAgentsInstrumentor } from "./openai-agents";
 import { typeORMInstrumentor } from "./typeorm";
 import { typeSafeInstrumentor } from "./typesafe";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
+import { resolveCostExcludedNames } from "../processors/instrumentation-span-processor";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
 import { propagation } from "@opentelemetry/api";
 import {
@@ -280,11 +281,25 @@ function resolveRootInstrumentNames(
   return resolved;
 }
 
+/**
+ * Names of the instrumentations excluded from cost by the newest init. The
+ * TracerProvider outlives `Netra.shutdown()`, and processors from earlier inits
+ * stay on it, so they all share this one set and each init replaces its
+ * contents. Otherwise an old exclusion would keep dropping usage after a re-init.
+ */
+const costExcludedNames = new Set<string>();
+
+function replaceCostExcludedNames(names: ReadonlySet<string>): void {
+  costExcludedNames.clear();
+  names.forEach((name) => costExcludedNames.add(name));
+}
+
 export function initInstrumentations(
   config: Config,
   instruments?: Set<NetraInstruments>,
   blockInstruments?: Set<NetraInstruments>,
   rootInstruments?: Set<NetraInstruments>,
+  costExcludedInstruments?: Set<NetraInstruments>,
 ): TracerProviderWithProcessors | null {
   // Resolve effective instruments: use DEFAULT_INSTRUMENTS when not provided
   const enableAll = instruments != null && instruments.has(NetraInstruments.ALL);
@@ -295,6 +310,8 @@ export function initInstrumentations(
     rootInstruments,
     blockInstruments,
   );
+
+  replaceCostExcludedNames(resolveCostExcludedNames(costExcludedInstruments));
 
   // Map Netra instruments to Traceloop instrument modules
   const instrumentModules: InitializeOptions["instrumentModules"] = {};
@@ -831,7 +848,8 @@ function addCustomSpanProcessors(
     // an external setAttribute call). The chain is:
     //
     //   External setAttribute call
-    //     → SpanIOProcessor (outermost: routes/assembles IO attributes)
+    //     → InstrumentationSpanProcessor (outermost, on cost-excluded spans only: drops usage attributes)
+    //     → SpanIOProcessor (outermost on all other spans: routes/assembles IO attributes)
     //       → SerializationSpanProcessor (middle: serializes & truncates values)
     //         → ScrubbingSpanProcessor (innermost: scrubs sensitive data)
     //           → OTel original setAttribute
@@ -872,7 +890,8 @@ function addCustomSpanProcessors(
     const serializationProcessor = new SerializationSpanProcessor();
     provider.addSpanProcessor(serializationProcessor);
 
-    // 3. Span I/O Processor (wraps setAttribute — outermost layer)
+    // 3. Span I/O Processor (wraps setAttribute — outermost layer, except on
+    //    cost-excluded spans, see 4)
     //    Routes IO-related attributes, assembles input/output from gen_ai.*
     //    and traceloop.* keys. Assembled values flow through serialize → scrub.
     const spanIOProcessor = new SpanIOProcessor();
@@ -880,8 +899,11 @@ function addCustomSpanProcessors(
 
     // 4. Instrumentation Span Processor - tags instrumentation name.
     //    Runs AFTER wrappers are in place so its setAttribute calls flow
-    //    through the full chain.
-    const instrumentationProcessor = new InstrumentationSpanProcessor();
+    //    through the full chain. For cost-excluded instrumentations it also
+    //    wraps setAttribute to drop usage keys; registered last among the
+    //    wrappers, that wrapper is the outermost, so the keys never reach
+    //    SpanIOProcessor's token aliasing.
+    const instrumentationProcessor = new InstrumentationSpanProcessor(costExcludedNames);
     provider.addSpanProcessor(instrumentationProcessor);
 
     // 5. Session Span Processor - adds session context (session_id, user_id, etc.)

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`costExcludedInstruments` Keeps LLM Cost From Being Counted Twice**: Some applications already report the cost of an LLM call on their own span, for example in a proxy or gateway layer. If the provider's instrumentation also records usage, Netra counts the call twice. `Netra.init({ costExcludedInstruments: new Set([NetraInstruments.OPENAI]) })` exports the spans of the listed instrumentations without `netra.usage`, every `gen_ai.usage.*` and `llm.usage.*` key, and `gen_ai.audio.duration`, so Netra records no cost or token counts for them. The spans themselves, with their model, prompts and completions, are kept. `NetraInstruments.ALL` excludes every instrumentation. `NetraInstruments.ANTHROPIC` also covers the spans that `@anthropic-ai/sdk` `>=0.134.0` emits itself. Usage set on spans created with `Netra.startSpan` or the decorators is always counted, even when their name matches an instrumentation. Nothing is excluded by default. Values that are not `NetraInstruments` members are ignored with a warning, and after `Netra.shutdown()` a new `Netra.init()` replaces the earlier list.
+
 ### Removed
 
 - **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
