@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Patched axios**: The SDK now requires `axios` 1.22.0 or later, which fixes GHSA-6746-99mh-37fc and GHSA-26pv-57r2-4g6r and brings a patched `follow-redirects`.
+- **Patched axios**: The SDK now requires `axios` 1.22.0 or later, which fixes GHSA-6746-99mh-37fc and GHSA-26pv-57r2-4g6r and brings a patched `follow-redirects` (GHSA-mrwp-f3q8-3g9p).
 
 ## [1.14.0] - 2026-12-02
 
