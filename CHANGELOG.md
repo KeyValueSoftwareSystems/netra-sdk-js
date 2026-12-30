@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.13.0] - 2026-11-23
+## [Unreleased]
 
 ### Upgrading
 
@@ -23,8 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`NETRA_PROPAGATE_BAGGAGE_HOSTS`**: Comma-separated hosts, and their subdomains, that receive the user, session and tenant on calls made with `http`, `https` and `fetch`. Requires the HTTP instrument; Netra warns at startup if it is set while HTTP tracing is off.
 - **`NETRA_TRUST_INBOUND_BAGGAGE`**: Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly.
 
+### Removed
+
+- **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
+
 ### Changed
 
+- **Long Conversations Stay Valid JSON**: When `input`/`output` exceed `NETRA_SPAN_ATTRIBUTE_MAX_SIZE`, long contents are shortened and marked `__truncated__`, every message keeping its place, so a long system prompt no longer pushes the user message out of the list. When that isn't enough, the oldest messages are dropped.
+- **One Shape for Tool Calls**: A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: `@google/genai` requests record earlier function calls and responses in `contents` as JSON text inside the message, and `@google/generative-ai` requests record only the text parts of earlier turns. Before, tool calls in `output` were `tool` entries without the id, assistant tool-call messages in a Chat Completions request were dropped, and Anthropic tool results held `{tool_use_id, content, is_error}`. A Chat Completions choice's `finish_reason` is recorded on its last entry.
+- **Mistral Inline Images and Documents**: Base64 images and documents in Mistral message chunks are recorded as `[image]` / `[file]`, as on OpenAI decision spans.
 - **Requests From Other Services Are Their Own Root**: When a request arrives from another traced service, its first span here is now the root of that request. `setRootInput`, `setRootOutput` and the LLM-call marker now work for these requests, and two requests arriving on the same trace each keep their own root.
 - **Content Tracing Off Covers Every Integration**: With `traceContent: false`, prompts, completions, tool arguments and results, and function inputs and outputs are kept out of traces for every integration, including LangGraph, OpenAI Agents and Vercel AI SDK telemetry. Tool definitions are reduced to each tool's type and name.
 - **No Prompt Requests to Traceloop**: The SDK no longer fetches prompts from Traceloop's prompt registry. Use `Netra.prompts.getPrompt()` for prompts.
@@ -32,11 +39,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Scrubbing Fails Closed**: When scrubbing an attribute fails, the attribute is recorded as `[SCRUBBED]` instead of its unscrubbed value.
+- **Scrubbing Keeps JSON Valid**: An attribute holding a JSON object or array, such as `input` / `output`, is scrubbed value by value, so it stays valid JSON and a secret at the end of one message no longer swallows the next. Keys inside it are scrubbed too, and the value of a credential key (matched by whole word, such as `password`, `api_key` or `accessToken`) is replaced, including inside tool-call arguments (`"password": "hunter2"`). JSON that can't be parsed, or is nested too deep, is scrubbed as plain text.
+- **Content Tracing Off for OpenAI Agents and LangGraph**: With `traceContent: false`, OpenAI Agents and LangGraph spans no longer record prompts, replies, graph and node inputs/outputs, or tool arguments and results. Model, usage, names and errors are still recorded.
+- **OpenAI Agents Tool Call IDs**: Function calls and results in an Agents SDK span's input now keep their `tool_call_id`; the SDK names the field `callId`, which was not read before.
+- **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
+- **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
+- **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
 - **Identity Stays With Its Request**: A user, session or tenant set while handling one request no longer applies to later requests that set none.
 - **Credentials Hidden in Tool Definitions**: Recorded tool definitions hide credentials under keys such as `headers`, `authorization`, `*_token`, `*_secret`, `*_key` and `password`. URLs keep only their scheme and host, so tokens in a URL's path or query are not recorded.
 - **Test Runs Link to Their Session**: Test-run items are linked to the session set with `Netra.setSessionId()` or `Netra.withSession()`.
 - **Span Blocking Stays Local**: `withBlockedSpansLocal` blocks spans only in the service that calls it.
 - **CommonJS on Older Node Versions**: Loading the SDK with `require()` no longer fails on Node 18, Node 20 before 20.19 and Node 22 before 22.12.
+
+## [1.14.0] - 2026-12-02
+
+### Added
+
+- **Dataset Item Names and Tags**: `DatasetItem` has a new optional `name`, which Netra shows as the test case name. `evaluation.addDatasetItem` sends it in the item's metadata as `scenarioName`, and `runTestSuite` does the same for local items (items without a dataset item ID). Items fetched from a dataset are sent by ID, so their name comes from the dataset itself. A `scenarioName` already set in `metadata` wins over `name`, and the caller's `metadata` object is never changed. Items without a name are sent exactly as before. `evaluation.getDataset` now also reads each item's `name` and `tags`, so `DatasetRecord` has a `name` (`undefined` when missing) and `tags` (an empty array when missing). Backends that do not return these fields are still supported, and a name or tag that is not a string is ignored.
+
+### Changed
+
+- **`addDatasetItem` Sends Only Accepted Fields**: `evaluation.addDatasetItem` now accepts a `DatasetItem` as well as a `DatasetEntry`, so `metadata`, `tags` and `name` can be passed. It sends only `input`, `expectedOutput`, `metadata` and `tags`. Other keys, such as a `DatasetEntry`'s or fetched record's `id` and `datasetId`, are no longer sent, because the backend rejects them. A record fetched with `getDataset` can be added to another dataset as it is, keeping its name and tags.
+
+## [1.13.0] - 2026-11-24
+
+### Added
+
+- **OpenAI Decisions API**: Calls to `client.decisions.create` (openai `>=7.30.0`) are traced as one `openai.decision` span with `llm.request.type` set to `decision`. The `input` attribute is a JSON array of the input items followed by the questions as the last entry. A string input becomes one user message, function and custom tool calls become `assistant` entries holding `{name, arguments}`, and their outputs become `tool` entries; both carry the call's `tool_call_id`. The answers are recorded as the `output` attribute. Model, token usage and duration are recorded as on other OpenAI spans. On older openai versions the patch is skipped without a warning.
+- **Gemini Decisions API**: Calls to `client.decisions.create` in `@google/genai` (`>=3.6`) are traced as one `google_genai.decision` span, with the same `input` / `output` shape as OpenAI decision spans. The `models/` prefix is removed from the model name, which is recorded as both the request and response model. Token usage is recorded from the `total_input_tokens`, `total_output_tokens` (plus `total_thought_tokens`), `total_tokens` and `total_cached_tokens` fields. When Gemini blocks the input, `prompt_feedback.block_reason` is recorded as `llm.response.finish_reason`. Older `@google/genai` versions without the Decisions API keep working and are not patched.
+- **TypeSafe (Jev) Instrumentation**: `TypeSafeClient.systemOne` calls from `@typesafe-ai/sdk` (`>=0.7.0`, an optional peer dependency) are traced as one `typesafe.system_one` span with `gen_ai.system` set to `TypeSafe` and `llm.request.type` set to `decision`. The span records the request and response model, token usage, duration, the state and questions as `input`, and the answers as `output`. On failure it records `error.type`, the exception and an `ERROR` status. It is enabled by default as `NetraInstruments.TYPESAFE` and can be turned off with `blockInstruments`. The SDK's own `APIPromise` is returned unchanged, so `.withResponse()`, `.asResponse()` and `.map()` keep working.
+- **Decision Content Limits**: For all three decision spans, content attributes are recorded only when content tracing is on. They stay within `NETRA_SPAN_ATTRIBUTE_MAX_SIZE` and are always valid JSON: the questions take at most half of `input`, the rest of the input is cut to the room left, and answers that do not fit are dropped whole. Inline base64 images and files are replaced with placeholders such as `[image]` and `[file]`. A failure while recording an attribute is logged and never fails the call.
+
+### Changed
+
+- **openai 7 Supported**: The `openai` peer dependency range now includes `^7.0.0`.
+- **Un-Awaited Failing Calls**: An OpenAI, Groq or Anthropic call that is never awaited and fails no longer raises `unhandledRejection` while Netra is installed; the error is recorded on the span instead. Do not rely on `unhandledRejection` alerts for these calls.
+
+### Fixed
+
+- **SDK Return Objects Kept Intact**: The OpenAI and Groq instrumentations now return the SDK's own `APIPromise`, so `.withResponse()`, `.asResponse()`, `.parse()` and the stream helpers no longer throw. OpenAI, Groq and Mistral streams are the SDK's own stream objects again, keeping `controller`, `tee()` and `toReadableStream()`. Breaking out of a stream now closes the connection and exports the span. A stream read only through `tee()`, `toReadableStream()` or `getReader()` works, but its span is not ended.
+- **LangGraph Streams**: `graph.stream()` yields the graph's chunks again instead of `{done, value}` objects. The workflow context no longer leaks into the caller, so later graph calls in the same request are traced.
+- **Anthropic Crash on Caught Errors**: An API error that the app caught through `.withResponse()` no longer becomes an unhandled rejection that crashes the process.
+- **Base64 Embedding Dimensions**: `llm.response.embedding_dimensions` is now also recorded for base64-encoded embeddings, the OpenAI SDK default.
 
 ## [1.12.2] - 2026-11-04
 

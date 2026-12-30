@@ -93,6 +93,8 @@ describe("traceContent: false", () => {
       span.setAttribute("gen_ai.tool.definitions", '[{"name":"x","headers":{"a":"SECRET"}}]');
       span.setAttribute("gen_ai.request.model", "gpt-x");
       span.setAttribute("gen_ai.completion.0.finish_reason", "stop");
+      span.setAttribute("gen_ai.completion.0.refusal", "SECRET refusal");
+      span.setAttribute("gen_ai.completion.0.tool_calls.0.name", "SECRET_tool");
       SessionManager.setInput("SECRET input");
       SessionManager.setOutput("SECRET output");
       SessionManager.addConversation("input" as any, "user", "SECRET conversation");
@@ -103,7 +105,10 @@ describe("traceContent: false", () => {
     expect(allAttributes()).not.toContain("SECRET");
     // Metadata is kept.
     expect(span.attributes["gen_ai.request.model"]).toBe("gpt-x");
-    expect(span.attributes["gen_ai.completion.0.finish_reason"]).toBe("stop");
+    // Indexed message keys are only ever folded into input / output, so none survive.
+    expect(Object.keys(span.attributes).filter((k) => /^gen_ai\.(prompt|completion)\./.test(k))).toEqual([]);
+    expect(span.attributes["input"]).toBe("");
+    expect(span.attributes["output"]).toBe("");
   });
 
   it("drops content passed as attributes when the span starts", () => {
@@ -114,6 +119,15 @@ describe("traceContent: false", () => {
     expect(allAttributes()).not.toContain("SECRET");
     expect(span.attributes["input"]).toBe("");
     expect(span.attributes["output"]).toBe("");
+  });
+
+  it("does not write folded messages when content tracing is off by the time the span ends", () => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "true");
+    const span = tracer.startSpan("llm");
+    span.setAttribute("gen_ai.prompt.0.content", "SECRET prompt");
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "false");
+    span.end();
+    expect(allAttributes()).not.toContain("SECRET");
   });
 
   it("drops content written straight into span attributes before export", async () => {

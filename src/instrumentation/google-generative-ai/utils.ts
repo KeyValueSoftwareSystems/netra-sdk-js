@@ -9,8 +9,14 @@
 
 import { Span } from "@opentelemetry/api";
 import { safeStringify } from "../../utils/serialization";
+import { toolCallEntry, toolResultEntry } from "../message-builder";
 import { SpanAttributes } from "../span-attributes";
-import { isTraceContentEnabled } from "../utils";
+import {
+  isTraceContentEnabled,
+  TracedMessage,
+  writeCompletionAttributes,
+  writePromptAttributes,
+} from "../utils";
 
 /**
  * Extract the model name from the model string.
@@ -157,24 +163,46 @@ export function setRequestAttributes(
 
   // Content tracing - prompts
   if (isTraceContentEnabled()) {
-    _setPromptAttributes(span, kwargs, args);
+    writePromptAttributes(span, _buildPromptMessages(kwargs, args));
   }
 }
 
-/**
- * Extract and set prompt content from Google Generative AI request
- */
-function _setPromptAttributes(
-  span: Span,
+/** A prompt message; `inline_data_count` counts its inline data (e.g. image) parts. */
+type PromptMessage = TracedMessage & { inline_data_count?: number };
+
+/** Join the text of the `parts` that have any. */
+function joinTextParts(parts: Array<Record<string, unknown>>): string {
+  return parts
+    .filter((p) => p.text !== undefined)
+    .map((p) => String(p.text))
+    .join("");
+}
+
+/** A tool call entry per function call part and a tool result entry per function response part. */
+function toolPartEntries(parts: unknown[]): TracedMessage[] {
+  const entries: TracedMessage[] = [];
+  for (const part of parts) {
+    const call = (part as any)?.functionCall;
+    const result = (part as any)?.functionResponse;
+    if (call && typeof call === "object") {
+      entries.push(toolCallEntry(call.name, call.args, call.id));
+    } else if (result && typeof result === "object") {
+      entries.push(toolResultEntry(result.response, result.id));
+    }
+  }
+  return entries;
+}
+
+/** Extract the prompt messages from a Google Generative AI request. */
+function _buildPromptMessages(
   kwargs: Record<string, unknown>,
   args: any,
-): void {
+): PromptMessage[] {
   // For generateContent, the prompt can be:
   // 1. A string (simple prompt)
   // 2. An array of Parts (Array<string | Part>)
   // 3. A GenerateContentRequest object with contents array
-
-  let promptIndex = 0;
+  const messages: PromptMessage[] = [];
 
   // 1. Add system instruction if present (from getGenerativeModel)
   if (kwargs.systemInstruction !== undefined) {
@@ -187,10 +215,7 @@ function _setPromptAttributes(
       systemInstruction.parts &&
       Array.isArray(systemInstruction.parts)
     ) {
-      systemContent = systemInstruction.parts
-        .filter((p: any) => p.text !== undefined)
-        .map((p: any) => String(p.text))
-        .join("");
+      systemContent = joinTextParts(systemInstruction.parts);
     } else if (systemInstruction.text) {
       systemContent = String(systemInstruction.text);
     } else {
@@ -198,15 +223,7 @@ function _setPromptAttributes(
     }
 
     if (systemContent) {
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.role`,
-        "system",
-      );
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-        systemContent,
-      );
-      promptIndex++;
+      messages.push({ role: "system", content: systemContent });
     }
   }
 
@@ -216,40 +233,22 @@ function _setPromptAttributes(
       const role = normalizeGenerativeAIRole(String(turn.role ?? "user"));
       const parts = turn.parts as Array<Record<string, unknown>> | undefined;
       if (Array.isArray(parts)) {
-        const textContent = parts
-          .filter((p) => p.text !== undefined)
-          .map((p) => String(p.text))
-          .join("");
+        const textContent = joinTextParts(parts);
         if (textContent) {
-          span.setAttribute(
-            `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.role`,
-            role,
-          );
-          span.setAttribute(
-            `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-            textContent,
-          );
-          promptIndex++;
+          messages.push({ role, content: textContent });
         }
+        messages.push(...toolPartEntries(parts));
       }
     }
   }
 
   // 3. Add prompts from args (generateContent/embedContent call)
-  if (!args) return;
+  if (!args) return messages;
 
   // Handle string prompt
   if (typeof args === "string") {
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.role`,
-      "user",
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-      args,
-    );
-    promptIndex++;
-    return;
+    messages.push({ role: "user", content: args });
+    return messages;
   }
 
   // Handle Array<string | Part>
@@ -264,17 +263,10 @@ function _setPromptAttributes(
       .join(" ");
 
     if (textParts) {
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.role`,
-        "user",
-      );
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-        textParts,
-      );
-      promptIndex++;
+      messages.push({ role: "user", content: textParts });
     }
-    return;
+    messages.push(...toolPartEntries(args));
+    return messages;
   }
 
   // Handle GenerateContentRequest object { contents: [...] }
@@ -283,41 +275,13 @@ function _setPromptAttributes(
     for (const content of contents) {
       const role = normalizeGenerativeAIRole(String(content.role ?? "user"));
       const parts = content.parts as Array<Record<string, unknown>> | undefined;
+      if (!Array.isArray(parts)) continue;
 
-      if (Array.isArray(parts)) {
-        const textParts = parts
-          .filter((p) => p.text !== undefined)
-          .map((p) => String(p.text))
-          .join("");
-
-        const inlineDataParts = parts.filter((p) => p.inlineData !== undefined);
-
-        // Reserve a prompt slot for this content block regardless of whether
-        // it has text, so inline-data metadata always references a valid index.
-        const slotIndex = promptIndex;
-
-        if (textParts || inlineDataParts.length > 0) {
-          span.setAttribute(
-            `${SpanAttributes.LLM_PROMPTS}.${slotIndex}.role`,
-            role,
-          );
-          if (textParts) {
-            span.setAttribute(
-              `${SpanAttributes.LLM_PROMPTS}.${slotIndex}.content`,
-              textParts,
-            );
-          }
-          promptIndex++;
-        }
-
-        if (inlineDataParts.length > 0) {
-          span.setAttribute(`gen_ai.prompt.${slotIndex}.has_inline_data`, true);
-          span.setAttribute(
-            `gen_ai.prompt.${slotIndex}.inline_data_count`,
-            inlineDataParts.length,
-          );
-        }
-      }
+      const message: PromptMessage = { role, content: joinTextParts(parts) };
+      const inlineDataCount = parts.filter((p) => p.inlineData !== undefined).length;
+      if (inlineDataCount > 0) message.inline_data_count = inlineDataCount;
+      if (message.content || inlineDataCount > 0) messages.push(message);
+      messages.push(...toolPartEntries(parts));
     }
   }
 
@@ -325,26 +289,16 @@ function _setPromptAttributes(
   if (args.content !== undefined) {
     const content = args.content as Record<string, unknown> | string;
     if (typeof content === "string") {
-      span.setAttribute(
-        `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-        content,
-      );
-      promptIndex++;
+      messages.push({ role: "user", content });
     } else if (content.parts !== undefined) {
-      const parts = content.parts as Array<Record<string, unknown>>;
-      const textContent = parts
-        .filter((p) => p.text !== undefined)
-        .map((p) => String(p.text))
-        .join("");
+      const textContent = joinTextParts(content.parts as Array<Record<string, unknown>>);
       if (textContent) {
-        span.setAttribute(
-          `${SpanAttributes.LLM_PROMPTS}.${promptIndex}.content`,
-          textContent,
-        );
-        promptIndex++;
+        messages.push({ role: "user", content: textContent });
       }
     }
   }
+
+  return messages;
 }
 
 /**
@@ -556,50 +510,24 @@ function _setCompletionAttributes(
     | undefined;
   if (!Array.isArray(candidates)) return;
 
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
+  const messages: TracedMessage[] = [];
+  for (const candidate of candidates) {
     const content = candidate.content as Record<string, unknown> | undefined;
+    const parts = content?.parts as Array<Record<string, unknown>> | undefined;
+    if (!content || !Array.isArray(parts)) continue;
 
-    if (!content) continue;
-
-    const role = normalizeGenerativeAIRole(String(content.role ?? "model"));
-    const parts = content.parts as Array<Record<string, unknown>> | undefined;
-
-    if (!Array.isArray(parts)) continue;
-
-    // Extract text from parts
-    const textContent = parts
-      .filter((p) => p.text !== undefined)
-      .map((p) => String(p.text))
-      .join("");
-
+    const textContent = joinTextParts(parts);
     if (textContent) {
-      span.setAttribute(`${SpanAttributes.LLM_COMPLETIONS}.${i}.role`, role);
-      span.setAttribute(
-        `${SpanAttributes.LLM_COMPLETIONS}.${i}.content`,
-        textContent,
-      );
+      const role = normalizeGenerativeAIRole(String(content.role ?? "model"));
+      messages.push({ role, content: textContent });
     }
 
-    // Track function calls
-    const functionCalls = parts.filter((p) => p.functionCall !== undefined);
-    if (functionCalls.length > 0) {
-      span.setAttribute(
-        `gen_ai.completion.${i}.function_call_count`,
-        functionCalls.length,
-      );
-
-      for (let j = 0; j < functionCalls.length; j++) {
-        const fc = functionCalls[j].functionCall as Record<string, unknown>;
-        if (fc.name !== undefined) {
-          span.setAttribute(
-            `gen_ai.completion.${i}.function_call.${j}.name`,
-            String(fc.name),
-          );
-        }
-      }
+    for (const part of parts) {
+      const fc = part.functionCall as Record<string, unknown> | undefined;
+      if (fc) messages.push(toolCallEntry(fc.name ?? "", fc.args ?? {}));
     }
   }
+  writeCompletionAttributes(span, messages);
 }
 
 /**

@@ -10,6 +10,18 @@ export function getCurrentSessionId(): string | undefined {
     return getSessionValue("session_id") || undefined;
 }
 
+const SCENARIO_NAME_KEY = "scenarioName";
+
+export function withScenarioName(
+    metadata: Record<string, any> | undefined,
+    name: unknown,
+): Record<string, any> | undefined {
+    if (typeof name !== "string" || !name || metadata?.[SCENARIO_NAME_KEY]) {
+        return metadata;
+    }
+    return { ...(metadata ?? {}), [SCENARIO_NAME_KEY]: name };
+}
+
 /**
  * Format the trace ID as a 32-digit hexadecimal string
  */

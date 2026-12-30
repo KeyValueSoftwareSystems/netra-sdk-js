@@ -1,7 +1,7 @@
 import { Span } from "@opentelemetry/api";
 import type { ChainValues } from "@langchain/core/utils/types";
 import { SpanAttributes } from "../span-attributes";
-import { isTraceContentEnabled } from "../utils";
+import { isTraceContentEnabled, writePromptAttributes } from "../utils";
 
 export const NetraLanggraphAttributes = {
   spanType: "netra.span.type",
@@ -17,6 +17,8 @@ const tagFilter = (tag: string) => {
 const metadataFilter = (key: string) => {
   return !key.startsWith("__");
 };
+
+// Entity input/output carries graph, node and tool data, so it is recorded only when content tracing is on.
 
 export function setGraphInputAttributes(
   span: Span,
@@ -174,17 +176,12 @@ function setLlmPrompts(span: Span, prompts: string[]): void {
   const seperator = ":";
   const roleMap: Record<string, string> = { human: "user" };
 
-  prompts.forEach((prompt, index) => {
+  const messages = prompts.map((prompt) => {
     const [role, ...rest] = prompt.split(seperator);
-    const content = rest.join(seperator);
-
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.role`,
-      roleMap[role.toLowerCase()] ?? role,
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${index}.content`,
-      content,
-    );
+    return {
+      role: roleMap[role.toLowerCase()] ?? role,
+      content: rest.join(seperator),
+    };
   });
+  writePromptAttributes(span, messages);
 }
