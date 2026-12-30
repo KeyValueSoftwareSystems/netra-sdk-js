@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
 - **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
 
+### Security
+
+- **Patched axios**: The SDK now requires `axios` 1.22.0 or later, which fixes GHSA-6746-99mh-37fc and GHSA-26pv-57r2-4g6r and brings a patched `follow-redirects` (GHSA-mrwp-f3q8-3g9p).
+
 ## [1.14.0] - 2026-12-02
 
 ### Added
