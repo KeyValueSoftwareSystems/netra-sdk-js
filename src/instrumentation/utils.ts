@@ -4,10 +4,18 @@
  */
 
 import { Span, context, type Context as OTelContext } from "@opentelemetry/api";
-import { Config } from "../config";
-import { Logger } from "../logger";
 import { safeStringify } from "../utils/serialization";
+import { toJson } from "./json-budget";
+import {
+  buildMessages,
+  toolCallEntries,
+  toolCallEntry,
+  toolResultEntry,
+  type TracedMessage,
+} from "./message-builder";
 import { SpanAttributes } from "./span-attributes";
+
+export type { TracedMessage };
 
 /**
  * Controls where native traces are sent.
@@ -98,16 +106,6 @@ export function modelAsDict(obj: unknown): Record<string, unknown> {
   }
 }
 
-/**
- * A normalized input or output message used for span attribute recording.
- * Providers can build TracedMessage[] using their own extraction logic and
- * pass it directly to writePromptAttributes / writeCompletionAttributes.
- */
-export interface TracedMessage {
-  role: string;
-  content: string;
-}
-
 export function isTraceContentEnabled(): boolean {
   const raw =
     process.env.TRACELOOP_TRACE_CONTENT ??
@@ -152,6 +150,13 @@ function setModelParams(span: Span, kwargs: Record<string, unknown>): void {
   }
 }
 
+// Responses API item types that carry a tool call, mapped to the key holding its arguments.
+const RESPONSE_TOOL_CALL_ARGUMENT_KEYS = new Map<unknown, string>([
+  ["function_call", "arguments"],
+  ["custom_tool_call", "input"],
+]);
+const RESPONSE_TOOL_OUTPUT_TYPES = new Set<unknown>(["function_call_output", "custom_tool_call_output"]);
+
 /**
  * Extracts input messages for OpenAI-compatible request shapes:
  *   - "chat": messages[] (standard Chat Completions API)
@@ -179,41 +184,8 @@ export function buildInputMessages(
     const rawMessages = kwargs.messages;
     if (!Array.isArray(rawMessages)) return messages;
     for (const msg of rawMessages) {
-      if (!isDict(msg) || !hasContent(msg.role) || !hasContent(msg.content)) {
-        continue;
-      }
-
-      if (msg.role !== "user" || !Array.isArray(msg.content)) {
-        messages.push({
-          role: msg.role,
-          content: safeStringify(msg.content),
-        });
-        continue;
-      }
-
-      const isToolResult = (b: unknown): b is Record<string, unknown> =>
-        isDict(b) && b.type === "tool_result";
-
-      const userBlocks = msg.content.filter((b) => !isToolResult(b));
-
-      if (userBlocks.length) {
-        messages.push({
-          role: "user",
-          content: safeStringify(userBlocks),
-        });
-      }
-
-      for (const block of msg.content) {
-        if (!isToolResult(block)) continue;
-
-        messages.push({
-          role: "tool",
-          content: safeStringify({
-            tool_use_id: block.tool_use_id,
-            content: block.content,
-            is_error: block.is_error ?? false,
-          }, Config.CONVERSATION_MAX_LEN),
-        });
+      if (isDict(msg) && hasContent(msg.role)) {
+        messages.push(...chatMessageEntries(msg));
       }
     }
   } else if (requestType === "response") {
@@ -226,7 +198,16 @@ export function buildInputMessages(
     } else if (Array.isArray(input)) {
       for (const msg of input) {
         if (!isDict(msg)) continue;
-        if (hasContent(msg.role) && hasContent(msg.content)) {
+        const argsKey = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(msg.type);
+        if (argsKey) {
+          if (hasContent(msg.name) || hasContent(msg[argsKey])) {
+            messages.push(toolCallEntry(msg.name ?? "", msg[argsKey] ?? "", msg.call_id));
+          }
+        } else if (RESPONSE_TOOL_OUTPUT_TYPES.has(msg.type)) {
+          if (hasContent(msg.output)) {
+            messages.push(toolResultEntry(msg.output, msg.call_id));
+          }
+        } else if (hasContent(msg.role) && hasContent(msg.content)) {
           messages.push({
             role: msg.role,
             content: safeStringify(msg.content),
@@ -244,12 +225,56 @@ export function buildInputMessages(
     // Embeddings / genericinput
     const input = kwargs.input ?? kwargs.inputs;
     if (hasContent(input)) {
-      const content = safeStringify(input, Config.CONVERSATION_MAX_LEN);
+      const content = safeStringify(input);
       messages.push({ role: "user", content });
     }
   }
 
   return messages;
+}
+
+const TOOL_BLOCK_TYPES = new Set(["tool_use", "tool_result"]);
+
+function isToolBlock(block: unknown): block is Record<string, any> {
+  return isDict(block) && TOOL_BLOCK_TYPES.has(block.type);
+}
+
+/** A message's content entry; a `tool` message is recorded as a tool result. */
+function contentEntry(role: string, content: unknown, toolCallId: unknown): TracedMessage {
+  return role === "tool"
+    ? toolResultEntry(content, toolCallId)
+    : { role, content: safeStringify(content) };
+}
+
+/**
+ * Entries for one chat message: its content, then one entry per tool call.
+ * Anthropic `tool_use` / `tool_result` content blocks and OpenAI-style
+ * `tool_calls` become tool call and tool result entries of their own.
+ */
+function chatMessageEntries(msg: Record<string, any>): TracedMessage[] {
+  const role = String(msg.role);
+  const toolCallId = msg.tool_call_id ?? msg.toolCallId;
+  const entries: TracedMessage[] = [];
+
+  if (Array.isArray(msg.content)) {
+    const contentBlocks = msg.content.filter((block) => !isToolBlock(block));
+    if (contentBlocks.length > 0) {
+      entries.push(contentEntry(role, contentBlocks, toolCallId));
+    }
+    for (const block of msg.content) {
+      if (!isToolBlock(block)) continue;
+      entries.push(
+        block.type === "tool_use"
+          ? toolCallEntry(block.name, block.input, block.id)
+          : toolResultEntry(block.content ?? "", block.tool_use_id),
+      );
+    }
+  } else if (hasContent(msg.content)) {
+    entries.push(contentEntry(role, msg.content, toolCallId));
+  }
+
+  entries.push(...toolCallEntries(msg.tool_calls ?? msg.toolCalls));
+  return entries;
 }
 
 /**
@@ -273,22 +298,20 @@ export function buildOutputMessages(
       const msg = choice.message ?? choice.delta;
       if (!msg) continue;
 
-      if (hasContent(msg.role) && hasContent(msg.content)) {
-        messages.push({ role: msg.role, content: String(msg.content) });
+      const choiceMessages: TracedMessage[] = [];
+      if (hasContent(msg.content)) {
+        choiceMessages.push({ role: msg.role || "assistant", content: messageContentText(msg.content) });
+      } else if (hasContent(msg.refusal)) {
+        choiceMessages.push({ role: msg.role || "assistant", content: String(msg.refusal) });
       }
+      choiceMessages.push(...toolCallEntries(msg.tool_calls ?? msg.toolCalls));
 
-      if (Array.isArray(msg.tool_calls)) {
-        for (const tc of msg.tool_calls as Array<Record<string, unknown>>) {
-          const fn = tc.function as Record<string, unknown> | undefined;
-          messages.push({
-            role: "tool",
-            content: JSON.stringify({
-              name: fn?.name ?? "",
-              arguments: fn?.arguments ?? "",
-            }),
-          });
-        }
+      // finish_reason belongs to the choice; record it on the choice's last entry.
+      const finishReason = choice.finish_reason ?? choice.finishReason;
+      if (choiceMessages.length > 0 && finishReason) {
+        choiceMessages[choiceMessages.length - 1].finish_reason = String(finishReason);
       }
+      messages.push(...choiceMessages);
     }
     return messages;
   }
@@ -310,25 +333,25 @@ export function buildOutputMessages(
     }
 
     if (hasOutputArray) {
-      for (const element of response.output as Array<Record<string, unknown>>) {
+      for (const element of response.output as Array<Record<string, any>>) {
+        const argsKey = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(element.type);
+        if (argsKey) {
+          messages.push(toolCallEntry(element.name ?? "", element[argsKey] ?? "", element.call_id));
+          continue;
+        }
         if (!Array.isArray(element.content)) continue;
-        for (const chunk of element.content as Array<Record<string, unknown>>) {
+        for (const chunk of element.content as Array<Record<string, any>>) {
           // Only include text from output[] when output_text has not already covered it
           if (!hasOutputText && hasContent(chunk.text)) {
             messages.push({ role: "assistant", content: String(chunk.text) });
           }
+          // output_text never contains refusals
+          if (chunk.type === "refusal" && hasContent(chunk.refusal)) {
+            messages.push({ role: "assistant", content: String(chunk.refusal) });
+          }
           // Always capture tool_use blocks — output_text never contains these
-          if (
-            (chunk as any).type === "tool_use" &&
-            (chunk as any).name
-          ) {
-            messages.push({
-              role: "tool",
-              content: JSON.stringify({
-                name: (chunk as any).name,
-                input: (chunk as any).input,
-              }),
-            });
+          if (chunk.type === "tool_use" && chunk.name) {
+            messages.push(toolCallEntry(chunk.name, chunk.input, chunk.id));
           }
         }
       }
@@ -343,10 +366,7 @@ export function buildOutputMessages(
       if (block.type === "text" && hasContent(block.text)) {
         messages.push({ role: "assistant", content: String(block.text) });
       } else if (block.type === "tool_use" && block.name) {
-        messages.push({
-          role: "tool",
-          content: JSON.stringify({ id: block.id, name: block.name, input: block.input }),
-        });
+        messages.push(toolCallEntry(block.name, block.input, block.id));
       }
     }
   }
@@ -355,83 +375,33 @@ export function buildOutputMessages(
 }
 
 /**
- * Writes a TracedMessage[] in two formats:
- *   1. gen_ai.prompt.{i}.role / gen_ai.prompt.{i}.content  (OTel GenAI conventions)
- *   2. "input" JSON blob (Netra dashboard attribute)
+ * A reply's `content` as text. Content chunks (Mistral) give the text of their
+ * text chunks, or the chunks as JSON when none is text.
  */
+function messageContentText(content: unknown): string {
+  if (!Array.isArray(content)) return String(content);
+  const texts = content
+    .filter((chunk) => isDict(chunk) && chunk.type === "text" && typeof chunk.text === "string")
+    .map((chunk) => chunk.text as string);
+  return texts.length > 0 ? texts.join("") : toJson(content);
+}
+
+/** Records `messages` as the span's `input` list, unless content tracing is off. */
 export function writePromptAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
-  if (messages.length === 0) return;
-
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${i}.role`,
-      msg.role,
-    );
-    span.setAttribute(
-      `${SpanAttributes.LLM_PROMPTS}.${i}.content`,
-      msg.content,
-    );
-  }
-
-  span.setAttribute("input", JSON.stringify(messages));
+  if (messages.length === 0 || !isTraceContentEnabled()) return;
+  span.setAttribute("input", buildMessages(messages));
 }
 
-/**
- * Writes a TracedMessage[] in two formats:
- *   1. gen_ai.completion.{i}.role / gen_ai.completion.{i}.content  (OTel GenAI conventions)
- *   2. "output" JSON blob (Netra dashboard attribute)
- *
- * Tool-call blocks in the messages are also written to gen_ai.response.tool_calls.*.
- */
+/** Records `messages` as the span's `output` list, unless content tracing is off. */
 export function writeCompletionAttributes(
   span: Span,
   messages: TracedMessage[],
 ): void {
-  if (messages.length === 0) return;
-
-  let completionIdx = 0;
-
-  for (const msg of messages) {
-    if (msg.role === "tool") {
-      // Tool entries are emitted as tool_call attributes, not completion entries
-      try {
-        const parsed = JSON.parse(msg.content) as Record<string, unknown>;
-        const toolData = {
-          name: parsed.name,
-          id: parsed.id,
-          input: parsed.input,
-          arguments: parsed.arguments,
-        };
-        span.setAttribute(
-          `gen_ai.response.completion.${completionIdx}.role`,
-          "tool",
-        );
-        span.setAttribute(
-          `gen_ai.response.completion.${completionIdx}.content`,
-          JSON.stringify(toolData),
-        );
-        completionIdx++;
-      } catch (error) {
-        Logger.error("Error parsing tool content:", error);
-      }
-    } else {
-      span.setAttribute(
-        `${SpanAttributes.LLM_COMPLETIONS}.${completionIdx}.role`,
-        msg.role,
-      );
-      span.setAttribute(
-        `${SpanAttributes.LLM_COMPLETIONS}.${completionIdx}.content`,
-        msg.content,
-      );
-      completionIdx++;
-    }
-  }
-
-  span.setAttribute("output", JSON.stringify(messages));
+  if (messages.length === 0 || !isTraceContentEnabled()) return;
+  span.setAttribute("output", buildMessages(messages));
 }
 
 // Request Attributes
@@ -456,7 +426,7 @@ export function setRequestAttributes(
 
   // Tool definitions
   if (Array.isArray(kwargs.tools)) {
-    span.setAttribute("tools", safeStringify(kwargs.tools, Config.ATTRIBUTE_MAX_LEN));
+    span.setAttribute("tools", safeStringify(kwargs.tools));
   }
 
   // Reasoning config
@@ -467,7 +437,6 @@ export function setRequestAttributes(
     );
   }
 
-  // Content tracing — extract once, write in bothformats
   if (isTraceContentEnabled()) {
     const messages = buildInputMessages(kwargs, requestType);
     writePromptAttributes(span, messages);
@@ -476,7 +445,7 @@ export function setRequestAttributes(
     if (kwargs.suffix !== undefined) {
       span.setAttribute(
         "llm.request.suffix",
-        safeStringify(kwargs.suffix, Config.CONVERSATION_MAX_LEN),
+        safeStringify(kwargs.suffix),
       );
     }
   }
@@ -500,16 +469,15 @@ export function setResponseAttributes(
     span.setAttribute(SpanAttributes.LLM_RESPONSE_MODEL, String(model));
   }
 
-  // Tokenusage
+  // Token usage
   setUsageAttributes(span, response);
 
-  // Finish reason (from firstchoice)
+  // Finish reason (from first choice)
   setFinishReason(span, response);
 
   // Embeddingmetadata
   setEmbeddingResponseMeta(span, response);
 
-  // Content tracing — extract once, write in bothformats
   if (isTraceContentEnabled()) {
     const messages = buildOutputMessages(response);
     writeCompletionAttributes(span, messages);
@@ -536,6 +504,37 @@ function setFinishReason(span: Span, response: Record<string, unknown>): void {
       span.setAttribute("gen_ai.response.finish_reason", String(reason));
     }
   }
+
+  // Responses API: why an incomplete response stopped (e.g. max_output_tokens, content_filter).
+  const incompleteReason = (response.incomplete_details as { reason?: unknown } | null | undefined)?.reason;
+  if (incompleteReason) {
+    span.setAttribute(SpanAttributes.LLM_RESPONSE_FINISH_REASON, String(incompleteReason));
+    span.setAttribute("gen_ai.response.finish_reason", String(incompleteReason));
+  }
+}
+
+// OpenAI splits GPT-5.6+ cache writes by TTL; each tier is billed at a different rate.
+const CACHE_WRITE_TTL_ATTRIBUTES = {
+  ttl_30m_tokens: SpanAttributes.LLM_USAGE_CACHE_CREATION_INPUT_TOKENS_30M,
+  ttl_12h_tokens: SpanAttributes.LLM_USAGE_CACHE_CREATION_INPUT_TOKENS_12H,
+} as const;
+
+/**
+ * Records OpenAI's per-TTL cache-write split from an input/prompt tokens
+ * details object. A tier reported as 0 is recorded; a missing or non-numeric
+ * tier is skipped.
+ */
+export function setCacheWriteTtlAttributes(
+  span: Span,
+  inputTokensDetails: unknown,
+): void {
+  if (!isDict(inputTokensDetails)) return;
+  const breakdown: unknown = inputTokensDetails.cache_write_tokens_details;
+  if (!isDict(breakdown)) return;
+  for (const [field, attribute] of Object.entries(CACHE_WRITE_TTL_ATTRIBUTES)) {
+    const tokens: unknown = breakdown[field];
+    if (typeof tokens === "number") span.setAttribute(attribute, tokens);
+  }
 }
 
 function setUsageAttributes(
@@ -547,7 +546,7 @@ function setUsageAttributes(
     | undefined;
   if (!usage) return;
 
-  const promptTokens = usage.prompt_tokens ?? usage.input_tokens;
+  const promptTokens = usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens;
   if (promptTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_PROMPT_TOKENS,
@@ -555,7 +554,7 @@ function setUsageAttributes(
     );
   }
 
-  const completionTokens = usage.completion_tokens ?? usage.output_tokens;
+  const completionTokens = usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens;
   if (completionTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_COMPLETION_TOKENS,
@@ -563,7 +562,7 @@ function setUsageAttributes(
     );
   }
 
-  const totalTokens = usage.total_tokens;
+  const totalTokens = usage.total_tokens ?? usage.totalTokens;
   if (totalTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_TOTAL_TOKENS,
@@ -585,13 +584,23 @@ function setUsageAttributes(
     );
   }
 
-  const cacheCreationTokens = usage.cache_creation_input_tokens;
+  const cacheCreationTokens =
+    usage.cache_creation_input_tokens ??
+    (
+      (usage.prompt_tokens_details ?? usage.input_tokens_details) as
+        | { cache_write_tokens?: unknown }
+        | undefined
+    )?.cache_write_tokens;
   if (cacheCreationTokens !== undefined) {
     span.setAttribute(
       SpanAttributes.LLM_USAGE_CACHE_CREATION_INPUT_TOKENS,
       Number(cacheCreationTokens),
     );
   }
+  setCacheWriteTtlAttributes(
+    span,
+    usage.prompt_tokens_details ?? usage.input_tokens_details,
+  );
 
   const reasoningTokens = (
     (usage.completion_tokens_details ?? usage.output_tokens_details) as
@@ -616,8 +625,14 @@ function setEmbeddingResponseMeta(
   span.setAttribute("llm.response.embedding_count", data.length);
 
   const firstItem = data[0] as Record<string, unknown>;
-  const embedding = firstItem?.embedding as number[] | undefined;
+  const embedding = firstItem?.embedding;
   if (Array.isArray(embedding)) {
     span.setAttribute("llm.response.embedding_dimensions", embedding.length);
+  } else if (typeof embedding === "string") {
+    // encoding_format "base64": packed float32 values, 4 bytes each.
+    span.setAttribute(
+      "llm.response.embedding_dimensions",
+      Buffer.byteLength(embedding, "base64") / 4,
+    );
   }
 }

@@ -1,5 +1,6 @@
 import { Tracer, Span, SpanKind, SpanStatusCode, context } from "@opentelemetry/api";
-import { Logger } from "../../logger";
+import { NetraLogger } from "../../netraLogger";
+import { mergeToolCallDeltas } from "../message-builder";
 import { setRequestAttributes, setResponseAttributes } from "./utils";
 import {
   defineHidden,
@@ -7,11 +8,25 @@ import {
   isPromise,
   shouldSuppressInstrumentation,
 } from "../utils";
+import {
+  isAsyncIterable,
+  wrapPromise,
+  wrapResponse,
+} from "../../utils/response-handler";
 
 type GroqRequestType = "chat";
 
 const CHAT_SPAN_NAME = "groq.chat";
 const STREAM_ENABLED_REQUESTS: GroqRequestType[] = ["chat"];
+
+function recordSpanError(span: Span, error: unknown): void {
+  NetraLogger.error("netra.instrumentation.groq:", error);
+  span.setStatus({
+    code: SpanStatusCode.ERROR,
+    message: error instanceof Error ? error.message : String(error),
+  });
+  span.recordException(error as Error);
+}
 
 function groqWrapper(
   tracer: Tracer,
@@ -46,27 +61,20 @@ function groqWrapper(
         setRequestAttributes(span, kwargs, requestType);
         const startTime = Date.now();
         const response = wrapped.call(instance, ...args);
-        if (isPromise(response)) {
-          return (async () => {
-            try {
-              const stream: any = await response;
-              return new AsyncStreamingWrapper(span, stream, startTime, kwargs);
-            } catch (error) {
-              Logger.error("netra.instrumentation.groq:", error);
-              span.setStatus({
-                code: SpanStatusCode.ERROR,
-                message: error instanceof Error ? error.message : String(error),
-              });
-              span.recordException(error as Error);
-              span.end();
-              throw error;
-            }
-          })();
+        if (isPromise(response) || isAsyncIterable(response)) {
+          // Keep Groq's own APIPromise and stream objects; see wrapResponse.
+          const collector = new AsyncStreamCollector(span, startTime, kwargs);
+          return wrapResponse(response, {
+            withContext: (fn) => fn(),
+            onChunk: (chunk) => collector.processChunk(chunk),
+            onError: (error) => recordSpanError(span, error),
+            finalize: (status) => collector.finish(status),
+          }, { deriveAPIPromise: true });
         } else {
           return new StreamingWrapper(span, response, startTime, kwargs);
         }
       } catch (error) {
-        Logger.error("netra.instrumentation.groq:", error);
+        NetraLogger.error("netra.instrumentation.groq:", error);
         span.setStatus({
           code: SpanStatusCode.ERROR,
           message: error instanceof Error ? error.message : String(error),
@@ -88,31 +96,21 @@ function groqWrapper(
             const startTime = Date.now();
             const response = wrapped.call(instance, ...args);
             if (isPromise(response)) {
-              return (async () => {
-                try {
-                  const value = await response;
-                  const endTime = Date.now();
-                  const responseDict = modelAsDict(value);
-                  setResponseAttributes(span, responseDict);
+              // wrapPromise keeps Groq's APIPromise (and its .withResponse(),
+              // .asResponse() and ._thenUnwrap()) instead of a plain Promise.
+              return wrapPromise(response, {
+                withContext: (fn) => fn(),
+                onSuccess: (value) => {
+                  setResponseAttributes(span, modelAsDict(value));
                   span.setAttribute(
                     "llm.response.duration",
-                    (endTime - startTime) / 1000
+                    (Date.now() - startTime) / 1000
                   );
                   span.setStatus({ code: SpanStatusCode.OK });
-                  span.end();
-                  return value;
-                } catch (error) {
-                  Logger.error("netra.instrumentation.groq:", error);
-                  span.setStatus({
-                    code: SpanStatusCode.ERROR,
-                    message:
-                      error instanceof Error ? error.message : String(error),
-                  });
-                  span.recordException(error as Error);
-                  span.end();
-                  throw error;
-                }
-              })();
+                },
+                onError: (error) => recordSpanError(span, error),
+                finalize: () => span.end(),
+              }, { deriveAPIPromise: true });
             } else {
               const endTime = Date.now();
               const responseDict = modelAsDict(response);
@@ -126,7 +124,7 @@ function groqWrapper(
               return response;
             }
           } catch (error) {
-            Logger.error("netra.instrumentation.groq:", error);
+            NetraLogger.error("netra.instrumentation.groq:", error);
             span.setStatus({
               code: SpanStatusCode.ERROR,
               message: error instanceof Error ? error.message : String(error),
@@ -219,11 +217,14 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
         this.ensureChoice(index);
 
         const delta = choice.delta || {};
-        if (delta?.content) {
+        if (delta?.content || delta?.tool_calls) {
           if (!choices[index].message) {
             choices[index].message = { role: "assistant", content: "" };
           }
-          choices[index].message.content += String(delta.content);
+          if (delta.content) {
+            choices[index].message.content += String(delta.content);
+          }
+          mergeToolCallDeltas(choices[index].message, delta.tool_calls);
         }
 
         if (choice.finish_reason) {
@@ -232,7 +233,8 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
       });
     }
 
-    if (chunkDict.usage) this.completeResponse.usage = chunkDict.usage;
+    const usage = chunkDict.usage ?? chunkDict.x_groq?.usage;
+    if (usage) this.completeResponse.usage = usage;
 
     if (chunkDict.response?.status === "completed") {
       const outputs = chunkDict.response.output || [];
@@ -268,79 +270,24 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
   }
 }
 
-export class AsyncStreamingWrapper
-  implements AsyncIterable<unknown>, AsyncIterator<unknown>
-{
-  private iterator: AsyncIterator<unknown> | null = null;
+/**
+ * Accumulates the chunks of an async stream. The stream itself is wrapped with
+ * `wrapAsyncIterable`, so the caller keeps Groq's own stream object
+ * (`controller`, `tee()`, `toReadableStream()`), and `break` ends the span.
+ */
+class AsyncStreamCollector {
   private completeResponse: Record<string, unknown> = {
     choices: [],
     model: "",
   };
-  // Assigned via defineHidden in constructor (non-enumerable to avoid circular JSON)
-  private span!: Span;
-  private response!: any;
-  private startTime!: number;
-  private requestKwargs!: Record<string, any>;
 
-  constructor(span: Span, response: any, startTime: number, requestKwargs: Record<string, any>) {
-    defineHidden(this, "span", span);
-    defineHidden(this, "response", response);
-    defineHidden(this, "startTime", startTime);
-    defineHidden(this, "requestKwargs", requestKwargs);
-  }
+  constructor(
+    private span: Span,
+    private startTime: number,
+    private requestKwargs: Record<string, any>
+  ) {}
 
-  toJSON() {
-    return this.completeResponse;
-  }
-
-  [Symbol.asyncIterator](): AsyncIterator<unknown> {
-    return this;
-  }
-
-  async next(): Promise<IteratorResult<unknown>> {
-    try {
-      if (!this.iterator) {
-        const isObject = this.response && typeof this.response === "object";
-        if (!isObject) {
-          throw new Error("Response is not an iterable");
-        }
-
-        if (Symbol.asyncIterator in this.response) {
-          this.iterator = (this.response as AsyncIterable<unknown>)[
-            Symbol.asyncIterator
-          ]();
-        } else if (Symbol.iterator in (this.response as any)) {
-          const syncIterator = (this.response as Iterable<unknown>)[
-            Symbol.iterator
-          ]();
-          this.iterator = {
-            async next() {
-              return syncIterator.next();
-            },
-          };
-        } else if (
-          typeof (this.response as AsyncIterator<unknown>).next === "function"
-        ) {
-          this.iterator = this.response as AsyncIterator<unknown>;
-        } else {
-          throw new Error("Response is not iterable");
-        }
-      }
-
-      const result = await this.iterator.next();
-      if (result.done) {
-        this.finalizeSpan(SpanStatusCode.OK);
-        return result;
-      }
-      this.processChunk(result.value);
-      return result;
-    } catch (error) {
-      this.finalizeSpan(SpanStatusCode.ERROR);
-      throw error;
-    }
-  }
-
-  private processChunk(chunk: any): void {
+  processChunk(chunk: any): void {
     const chunkDict = modelAsDict(chunk);
     const choices = this.completeResponse.choices as Array<
       Record<string, unknown>
@@ -359,14 +306,16 @@ export class AsyncStreamingWrapper
         const index = Number(choice.index || 0);
         this.ensureChoice(index);
         const delta = (choice.delta || {}) as Record<string, unknown>;
-        if (typeof delta === "object" && delta.content) {
-          const contentPiece = String(delta.content || "");
+        if (typeof delta === "object" && (delta.content || delta.tool_calls)) {
           const choiceEntry = choices[index];
           if (!choiceEntry.message) {
             choiceEntry.message = { role: "assistant", content: "" };
           }
           const message = choiceEntry.message as Record<string, unknown>;
-          message.content = String(message.content || "") + contentPiece;
+          if (delta.content) {
+            message.content = String(message.content || "") + String(delta.content);
+          }
+          mergeToolCallDeltas(message, delta.tool_calls);
         }
 
         if (choice.finish_reason) {
@@ -375,7 +324,8 @@ export class AsyncStreamingWrapper
       });
     }
 
-    if (chunkDict.usage) this.completeResponse.usage = chunkDict.usage;
+    const usage = chunkDict.usage ?? (chunkDict.x_groq as { usage?: unknown } | undefined)?.usage;
+    if (usage) this.completeResponse.usage = usage;
 
     // Response API
     if ((chunkDict.response as any)?.status === "completed") {
@@ -413,12 +363,13 @@ export class AsyncStreamingWrapper
     }
   }
 
-  private finalizeSpan(code: SpanStatusCode): void {
+  finish(status: "ok" | "error"): void {
     const endTime = Date.now();
     const duration = (endTime - this.startTime) / 1000;
     setResponseAttributes(this.span, this.completeResponse);
     this.span.setAttribute("llm.response.duration", duration);
-    this.span.setStatus({ code });
+    // On error, the status and exception were already recorded by onError.
+    if (status === "ok") this.span.setStatus({ code: SpanStatusCode.OK });
     this.span.end();
   }
 }

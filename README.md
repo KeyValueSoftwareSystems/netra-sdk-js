@@ -10,6 +10,7 @@
 - 🔧 **Multi-Provider Support**: Works with OpenAI, Google GenAI, Mistral, Anthropic, and more
 - 📈 **Session Management**: Track user sessions and custom attributes
 - 🌐 **Automatic Instrumentation**: Zero-code instrumentation for popular frameworks and libraries
+- ⚡ **Opt-in Read Caching**: In-memory TTL caching for read-heavy SDK calls (`getPrompt`, `getModelPricing`)
 
 ## 📦 Installation
 
@@ -21,6 +22,17 @@ npm install netra-sdk
 
 ## 🚀 Quick Start
 
+### Set the Endpoint and API Key
+
+Set these before you call `Netra.init()`, wherever your app runs (your shell, Docker containers, CI jobs). Without `NETRA_OTLP_ENDPOINT`, the SDK prints spans to the console instead of sending them to Netra, and your dashboard stays empty.
+
+```bash
+# US region
+export NETRA_OTLP_ENDPOINT="https://api.getnetra.ai/telemetry"
+# EU region: export NETRA_OTLP_ENDPOINT="https://api.eu.getnetra.ai/telemetry"
+export NETRA_API_KEY="your-api-key-here"
+```
+
 ### Basic Setup
 
 Initialize the Netra SDK at the start of your application (entry point). The `init()` method is async and waits for all instrumentations to be ready before returning:
@@ -30,7 +42,7 @@ import { Netra, NetraInstruments } from "netra-sdk";
 
 await Netra.init({
   appName: "my-ai-app",
-  headers: `x-api-key=${process.env.NETRA_API_KEY}`, // Optional: Send traces to Netra Platform
+  headers: `x-api-key=${process.env.NETRA_API_KEY}`,
   environment: "production",
   // Optional: Select specific instruments
   instruments: new Set([NetraInstruments.OPENAI, NetraInstruments.LANGCHAIN]),
@@ -38,6 +50,27 @@ await Netra.init({
 ```
 
 > **Note**: Always `await` the `init()` call to ensure all instrumentations (like OpenAI, Anthropic, LangGraph) are fully patched before your application starts using them. This is especially important in frameworks like NestJS where modules are loaded after initialization.
+
+#### Shutdown
+
+By default, `init()` flushes pending spans (for up to 5 seconds) when the process receives `SIGINT`/`SIGTERM`, crashes, or exits naturally. If your app handles these events itself, it stays in control; otherwise Node's default behaviour applies after the flush. To manage shutdown yourself, opt out and call `Netra.shutdown()`:
+
+```typescript
+await Netra.init({ appName: "my-ai-app", registerShutdownHooks: false });
+
+process.on("SIGTERM", async () => {
+  await new Promise((resolve) => server.close(resolve));
+  await Netra.shutdown(); // flush pending spans
+  process.exit(0);
+});
+```
+
+`Netra.shutdown()` is safe to call more than once or from several places at the same time.
+
+> **Notes**
+> - If your app has its own `uncaughtException` handler, the SDK leaves crashes to it and does not flush; call `Netra.shutdown()` there before exiting.
+> - If a library keeps a permanent signal listener (e.g. via `signal-exit`), `SIGTERM` may not stop the process. Use `registerShutdownHooks: false` and call `Netra.shutdown()` yourself.
+> - With `registerShutdownHooks: false`, a running simulation still listens for these events briefly so an interrupted run is marked `failed`.
 
 ## 🎯 Decorators
 
@@ -88,6 +121,7 @@ The SDK supports automatic instrumentation for various providers and frameworks:
 - Mistral AI
 - Groq
 - Together AI
+- TypeSafe (Jev) - `systemOne` calls via the `@typesafe-ai/sdk` client
 - Ollama
 - Bedrock (AWS)
 
@@ -184,12 +218,80 @@ async function generateContent(prompt: string) {
 }
 ```
 
+## 📝 Prompts API
+
+Fetch prompt versions from Prompt Studio via `Netra.prompts.getPrompt()`. Caching is **opt-in per call** — omit `useCache` (or set it to `false`) to always hit the API.
+
+Default TTL is **60 seconds** (`PROMPT_CACHE_TTL_SECONDS`). Override TTL for a single call with `cacheTtl`.
+
+```typescript
+import { Netra } from "netra-sdk";
+
+await Netra.init({
+  appName: "my-ai-app",
+});
+
+// Always fetches from the API (default)
+const prompt = await Netra.prompts.getPrompt({ name: "my-prompt" });
+
+// Cached for 60s (default TTL)
+const cached = await Netra.prompts.getPrompt({
+  name: "my-prompt",
+  useCache: true,
+});
+
+// Cached for 30s for this call only
+const shortLived = await Netra.prompts.getPrompt({
+  name: "my-prompt",
+  label: "production", // default label when omitted
+  useCache: true,
+  cacheTtl: 30,
+});
+```
+
+> **Note**: Cached prompts may be stale for up to the TTL after dashboard edits. Use `useCache: false` when you need the latest version immediately. `Netra.shutdown()` clears in-memory caches.
+
+## 💰 Models API
+
+Fetch model pricing via `Netra.models.getModelPricing()`. Caching is **opt-in per call** — omit `useCache` (or set it to `false`) to always hit the API.
+
+Default TTL is **300 seconds** (`MODEL_PRICING_CACHE_TTL_SECONDS`). Override TTL for a single call with `cacheTtl`.
+
+```typescript
+import { Netra } from "netra-sdk";
+
+await Netra.init({
+  appName: "my-ai-app",
+});
+
+// Always fetches from the API (default)
+const pricing = await Netra.models.getModelPricing();
+
+// Optional name filter
+const gptPricing = await Netra.models.getModelPricing({ name: "gpt-4o" });
+
+// Cached for 300s (default TTL)
+const cached = await Netra.models.getModelPricing({
+  useCache: true,
+});
+
+// Cached for 60s for this call only
+const shortLived = await Netra.models.getModelPricing({
+  name: "gpt-4o",
+  useCache: true,
+  cacheTtl: 60,
+});
+```
+
+> **Note**: Cached pricing may be stale for up to the TTL after dashboard edits. Use `useCache: false` when you need the latest values immediately. `Netra.shutdown()` clears in-memory caches.
+
 ## 🔧 Environment Variables
 
 You can configure the SDK using environment variables:
 
 | Variable | Description |
 |----------|-------------|
+| `NETRA_OTLP_ENDPOINT` | Netra endpoint: `https://api.getnetra.ai/telemetry` (US) or `https://api.eu.getnetra.ai/telemetry` (EU). Required to send traces to Netra; falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, and if neither is set, spans are printed to the console |
 | `NETRA_API_KEY` | API Key for Netra Platform |
 | `NETRA_APP_NAME` | Name of your application |
 | `NETRA_ENV` | Environment (e.g., prod, dev) |

@@ -4,13 +4,19 @@
  * Built on top of OpenTelemetry and Traceloop
  */
 
-import { context, Span, SpanKind, trace } from "@opentelemetry/api";
+import { trace } from "@opentelemetry/api";
 import { createRequire } from "module";
-import { Prompts, Dashboard, Evaluation, Usage } from "./api";
+import { Prompts, Dashboard, Evaluation, Usage, Models } from "./api";
 import { Config, NetraConfig } from "./config";
 import { initInstrumentations, instrumentationsReady, uninstrumentAll } from "./instrumentation";
-import { Logger } from "./logger";
+import { NetraLogger } from "./netraLogger";
 import { setSessionBaggage, withBlockedSpansLocal } from "./processors";
+import {
+  FLUSH_TIMEOUT_MS,
+  registerExitTask,
+  settleOtherExitTasks,
+  type ExitTask,
+} from "./shutdown-registry";
 import { ConversationType, SessionManager } from "./session-manager";
 import { Simulation } from "./simulation";
 import { SpanWrapper } from "./span-wrapper";
@@ -26,12 +32,14 @@ export {
 } from "./config";
 export { agent, span, task, workflow } from "./decorators";
 export {
-  AttributeSizeLimitProcessor,
   InstrumentationSpanProcessor,
   ScrubbingSpanProcessor,
+  SerializationSpanProcessor,
   SessionSpanProcessor,
   SpanIOProcessor,
 } from "./processors";
+export { safeStringify, TruncatingSerializer } from "./utils/serialization";
+export type { SafeStringifyOptions } from "./utils/serialization";
 export { ConversationType } from "./session-manager";
 export { SpanType } from "./types";
 export type { ActionModel, UsageModel, SpanOptions } from "./types";
@@ -66,6 +74,10 @@ export {
   Usage,
   // Prompts API
   Prompts,
+  PROMPT_CACHE_TTL_SECONDS,
+  // Models API
+  Models,
+  MODEL_PRICING_CACHE_TTL_SECONDS,
 } from "./api";
 
 export type {
@@ -91,6 +103,9 @@ export type {
   QueryDataParams,
   QueryResponse,
   Run,
+  SessionDetailsResponse,
+  SessionDetailsToolCall,
+  SessionDetailsTrace,
   SessionUsageData,
   SpansPage,
   TaskFunction,
@@ -105,15 +120,24 @@ export type {
   TraceSummary,
   GetPromptParams,
   PromptResponse,
+  // Models API
+  GetModelPricingParams,
+  ModelPrice,
+  ModelPricing,
 } from "./api";
 
 // Export simulation types and classes
 export { BaseTask, Simulation } from "./simulation";
 export type {
+  AfterAllFn,
+  AfterFn,
+  BeforeAllFn,
+  BeforeFn,
   ConversationResponse,
   ConversationResult,
-  CreateRunResult,
+  InitializeRunResult,
   ProcessedFile,
+  SimulationHooks,
   SimulationItem,
   SimulationOptions,
   SimulationResult,
@@ -133,14 +157,18 @@ export class Netra {
   private static _initialized = false;
   private static _config: Config | undefined;
   private static _tracer: any;
-  private static _rootSpan: Span | undefined;
   private static _metricsEnabled = false;
+  private static _shutdownPromise: Promise<void> | undefined;
+  private static _unregisterFlush: (() => void) | undefined;
+  private static readonly _flushTask: ExitTask = () => this.shutdown();
+  private static _beforeExit: (() => void) | undefined;
 
   static usage: Usage;
   static evaluation: Evaluation;
   static dashboard: Dashboard;
   static simulation: Simulation;
   static prompts: Prompts;
+  static models: Models;
 
   static getConfig(): Config {
     if (!this._config) {
@@ -153,9 +181,16 @@ export class Netra {
     return this._initialized;
   }
 
+  /**
+   * Initialize the Netra SDK.
+   */
   static async init(config: NetraConfig = {}): Promise<void> {
+    // Let an in-flight shutdown finish so it can't tear down this new init.
+    if (this._shutdownPromise) {
+      await this._shutdownPromise;
+    }
     if (this._initialized) {
-      Logger.warn("Netra.init() called more than once; ignoring subsequent calls.");
+      NetraLogger.notice("warn", "Netra.init() called more than once; ignoring subsequent calls.");
       return;
     }
 
@@ -163,7 +198,7 @@ export class Netra {
     this._config = cfg;
 
     // Wire the logger before anything else so all modules respect debugMode.
-    Logger.setDebugMode(cfg.debugMode);
+    NetraLogger.setDebugMode(cfg.debugMode);
 
     // Initialize instrumentations and get effective provider
     const effectiveProvider = initInstrumentations(
@@ -180,35 +215,41 @@ export class Netra {
     try {
       this.usage = new Usage(cfg);
     } catch (e) {
-      Logger.warn("Netra: failed to initialize usage client:", e);
+      NetraLogger.warn("Netra: failed to initialize usage client:", e);
     }
 
     try {
       this.evaluation = new Evaluation(cfg);
     } catch (e) {
-      Logger.warn("Netra: failed to initialize evaluation client:", e);
+      NetraLogger.warn("Netra: failed to initialize evaluation client:", e);
     }
 
     try {
       this.dashboard = new Dashboard(cfg);
     } catch (e) {
-      Logger.warn("Netra: failed to initialize dashboard client:", e);
+      NetraLogger.warn("Netra: failed to initialize dashboard client:", e);
     }
 
     try {
       this.simulation = new Simulation(cfg);
     } catch (e) {
-      Logger.warn("Netra: failed to initialize simulation client:", e);
+      NetraLogger.warn("Netra: failed to initialize simulation client:", e);
     }
 
     try {
       this.prompts = new Prompts(cfg);
     } catch (e) {
-      Logger.warn("Netra: failed to initialize prompts client:", e);
+      NetraLogger.warn("Netra: failed to initialize prompts client:", e);
+    }
+
+    try {
+      this.models = new Models(cfg);
+    } catch (e) {
+      NetraLogger.warn("Netra: failed to initialize models client:", e);
     }
 
     this._initialized = true;
-    Logger.info("Netra successfully initialized.");
+    NetraLogger.info("Netra successfully initialized.");
 
     {
       let pkgVersion = Config.LIBRARY_VERSION;
@@ -221,120 +262,132 @@ export class Netra {
       } catch {
         // keep defaults
       }
-      Logger.debug(
+      NetraLogger.debug(
         `SDK version=${pkgVersion} libraryVersion=${Config.LIBRARY_VERSION} build=langgraph-parenting-v3 packageJson=${pkgPath}`,
       );
     }
 
-    // Graceful shutdown logic
-    const handleSignal = async (signal: string) => {
-      Logger.log(`\nReceived ${signal}. Shutting down Netra SDK...`);
-      await this.shutdown();
-      process.exit(0);
-    };
-
-    const handleUncaughtException = async (error: Error) => {
-      Logger.error("Uncaught exception:", error);
-      Logger.error("Shutting down Netra SDK due to crash...");
-      try {
-        await this.shutdown();
-      } catch (err) {
-        Logger.error("Error during crash shutdown:", err);
-      }
-      process.exit(1);
-    };
-
-    // Handle process running out of work
-    process.once("beforeExit", async () => {
-      // beforeExit can be called multiple times if the loop fills up again
-      // but for our purpose, we just want to ensure flush happens if the script finishes
-      await this.shutdown();
-    });
-
-    // Handle termination signals
-    process.once("SIGINT", () => handleSignal("SIGINT"));
-    process.once("SIGTERM", () => handleSignal("SIGTERM"));
-
-    // Handle crashes
-    process.once("uncaughtException", handleUncaughtException);
-
-    // Create root span if enabled
-    if (cfg.enableRootSpan) {
-      // Use the effective tracer if available
-      const tracer = this._tracer || trace.getTracer("netra.root.span");
-      const rootName = `${Config.LIBRARY_NAME}.root.span`;
-
-      // Create the root span
-      this._rootSpan = tracer.startSpan(rootName, {
-        kind: SpanKind.INTERNAL,
-      });
-
-      if (this._rootSpan) {
-        if (cfg.appName) {
-          this._rootSpan.setAttribute("service.name", cfg.appName);
-        }
-        this._rootSpan.setAttribute("netra.environment", cfg.environment);
-        this._rootSpan.setAttribute(
-          "netra.library.version",
-          Config.LIBRARY_VERSION,
-        );
-
-        Logger.info(
-          "Netra root span created. Use Netra.runWithRootSpan() to parent spans under it.",
-        );
-      }
+    if (config.registerShutdownHooks !== false) {
+      this._registerShutdownHooks();
     }
 
     // Wait for all async instrumentations to be ready
     await instrumentationsReady;
   }
 
-  static async shutdown(): Promise<void> {
-    if (!this._initialized) {
+  /**
+   * Flush spans when the host process is going away, without taking over
+   * the process lifecycle: the SDK never decides when (or with which code)
+   * the process exits. Once flushed, if no other listener is handling the
+   * event, Node's default behaviour is restored (the signal is re-raised so
+   * the exit code is 128+n; an uncaught exception exits with code 1).
+   */
+  private static _registerShutdownHooks(): void {
+    if (this._unregisterFlush) {
       return;
     }
+
+    // The signal / crash paths are arbitrated by the shutdown registry, which
+    // owns the listeners for every part of the SDK so that no two of them race
+    // each other to re-raise.
+    this._unregisterFlush = registerExitTask(this._flushTask);
+
+    // `beforeExit` stays here deliberately. It fires on a benign loop drain and
+    // makes no exit-code decision, so it is not part of what the registry
+    // arbitrates; routing it through there would also let a normal idle moment
+    // consume tasks that are meant to run only when the process is dying.
+    const beforeExit = () => {
+      void this.shutdown();
+    };
+    this._beforeExit = beforeExit;
+    process.once("beforeExit", beforeExit);
+  }
+
+  private static _removeShutdownHooks(): void {
+    this._unregisterFlush?.();
+    this._unregisterFlush = undefined;
+    if (this._beforeExit) {
+      process.removeListener("beforeExit", this._beforeExit);
+      this._beforeExit = undefined;
+    }
+  }
+
+  /**
+   * Flush pending spans and release SDK resources. Safe to call more than
+   * once and from several places at the same time (e.g. the app's own SIGTERM
+   * handler while the SDK's hook is also flushing): concurrent callers share
+   * the same in-flight shutdown and all resolve once it has finished.
+   */
+  static shutdown(): Promise<void> {
+    if (this._shutdownPromise) {
+      return this._shutdownPromise;
+    }
+    if (!this._initialized) {
+      return Promise.resolve();
+    }
+    this._shutdownPromise = this._shutdown().finally(() => {
+      this._shutdownPromise = undefined;
+    });
+    return this._shutdownPromise;
+  }
+
+  private static async _shutdown(): Promise<void> {
+    this._removeShutdownHooks();
 
     // Unpatch any monkey-patched instrumentations first
     try {
       await uninstrumentAll();
     } catch (e) {
-      Logger.error("Error during uninstrumentAll:", e);
+      NetraLogger.error("Error during uninstrumentAll:", e);
     }
 
-    if (this._rootSpan) {
-      try {
-        this._rootSpan.end();
-      } catch (e) {
-      } finally {
-        this._rootSpan = undefined;
-      }
-    }
-
-    const FLUSH_TIMEOUT_MS = 5000;
-
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const traceProvider = trace.getTracerProvider();
+      // The global provider is OTel's ProxyTracerProvider, which has neither
+      // forceFlush nor shutdown; the real provider is its delegate.
+      const globalProvider = trace.getTracerProvider() as any;
+      const traceProvider =
+        typeof globalProvider.getDelegate === "function"
+          ? globalProvider.getDelegate()
+          : globalProvider;
+      // Flush only, never shut the provider down: Traceloop's initialize() is
+      // one-shot per process, so a later Netra.init() reuses this provider and
+      // would otherwise export nothing.
       const flushPromise = (async () => {
-        if (
-          "forceFlush" in traceProvider &&
-          typeof traceProvider.forceFlush === "function"
-        ) {
+        if (typeof traceProvider?.forceFlush === "function") {
           await traceProvider.forceFlush();
-        }
-        if (
-          "shutdown" in traceProvider &&
-          typeof traceProvider.shutdown === "function"
-        ) {
-          await traceProvider.shutdown();
         }
       })();
 
       await Promise.race([
         flushPromise,
-        new Promise((resolve) => setTimeout(resolve, FLUSH_TIMEOUT_MS)),
+        new Promise((resolve) => {
+          flushTimer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
+          // Don't let the budget itself hold the process open after the flush.
+          flushTimer.unref?.();
+        }),
       ]);
     } catch (e) {
-      Logger.error("Error during Netra trace shutdown:", e);
+      NetraLogger.error("Error during Netra trace shutdown:", e);
+    } finally {
+      clearTimeout(flushTimer);
+    }
+
+    try {
+      this.prompts?.clearCache();
+      this.models?.clearCache();
+    } catch (e) {
+      NetraLogger.error("Error clearing SDK API caches:", e);
+    }
+
+    // Wait for the other registered exit tasks (e.g. a simulation marking its
+    // run failed) before resolving. Applications shut down with
+    // `await Netra.shutdown(); process.exit(0)`, so resolving early would let
+    // them exit while a sibling task is still mid-request.
+    try {
+      await settleOtherExitTasks(this._flushTask);
+    } catch (e) {
+      NetraLogger.error("Error awaiting pending shutdown tasks:", e);
     }
 
     this._initialized = false;
@@ -361,24 +414,9 @@ export class Netra {
     SessionManager.setRootOutput(value);
   }
 
-  /**
-   * Run a function with the root span as the active parent context.
-   * All spans created within this function will be children of the root span.
-   * Note: required in JS because OTel JS has no persistent context.attach()
-   */
-  static runWithRootSpan<T>(fn: () => T): T {
-    if (!this._rootSpan) {
-      Logger.warn(
-        "runWithRootSpan: No root span available. Running function without parent context.",
-      );
-      return fn();
-    }
-    return context.with(trace.setSpan(context.active(), this._rootSpan), fn);
-  }
-
   static setSessionId(sessionId: string): void {
     if (typeof sessionId !== "string") {
-      Logger.error(`setSessionId: sessionId must be a string, got ${typeof sessionId}`);
+      NetraLogger.notice("error", `setSessionId: sessionId must be a string, got ${typeof sessionId}`);
       return;
     }
     if (sessionId) {
@@ -388,7 +426,7 @@ export class Netra {
         sessionId,
       );
     } else {
-      Logger.warn("setSessionId: Session ID must be provided for setting session_id.");
+      NetraLogger.notice("warn", "setSessionId: Session ID must be provided for setting session_id.");
     }
   }
 
@@ -398,7 +436,7 @@ export class Netra {
    */
   static setUserId(userId: string): void {
     if (typeof userId !== "string") {
-      Logger.error(`setUserId: userId must be a string, got ${typeof userId}`);
+      NetraLogger.notice("error", `setUserId: userId must be a string, got ${typeof userId}`);
       return;
     }
     if (userId) {
@@ -408,7 +446,7 @@ export class Netra {
         userId,
       );
     } else {
-      Logger.warn("setUserId: User ID must be provided for setting user_id.");
+      NetraLogger.notice("warn", "setUserId: User ID must be provided for setting user_id.");
     }
   }
 
@@ -418,7 +456,7 @@ export class Netra {
    */
   static setTenantId(tenantId: string): void {
     if (typeof tenantId !== "string") {
-      Logger.error(`setTenantId: tenantId must be a string, got ${typeof tenantId}`);
+      NetraLogger.notice("error", `setTenantId: tenantId must be a string, got ${typeof tenantId}`);
       return;
     }
     if (tenantId) {
@@ -428,7 +466,7 @@ export class Netra {
         tenantId,
       );
     } else {
-      Logger.warn("setTenantId: Tenant ID must be provided for setting tenant_id.");
+      NetraLogger.notice("warn", "setTenantId: Tenant ID must be provided for setting tenant_id.");
     }
   }
 
@@ -442,7 +480,7 @@ export class Netra {
         value,
       );
     } else {
-      Logger.warn("Both key and value must be provided for custom attributes.");
+      NetraLogger.notice("warn", "Both key and value must be provided for custom attributes.");
     }
   }
 
@@ -456,7 +494,7 @@ export class Netra {
     if (eventName && attributes) {
       SessionManager.setCustomEvent(eventName, attributes);
     } else {
-      Logger.warn("Both eventName and attributes must be provided for custom events.");
+      NetraLogger.notice("warn", "Both eventName and attributes must be provided for custom events.");
     }
   }
 

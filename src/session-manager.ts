@@ -10,10 +10,10 @@
 import { Span, context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorage } from "async_hooks";
 import { Config } from "./config";
-import { Logger } from "./logger";
+import { NetraLogger } from "./netraLogger";
 import { RootSpanProcessor } from "./processors/root-span-processor";
 import { ConversationType } from "./types";
-import { serializeValue } from "./utils/serialization";
+import { safeStringify } from "./utils/serialization";
 
 export { ConversationType };
 
@@ -30,6 +30,13 @@ interface EntityContext {
   spanStack: string[];
   spansByName: Map<string, Span[]>;
 }
+
+type ConversationEntry = {
+  type: string;
+  role: string;
+  content: string | Record<string, any>;
+  format: string;
+};
 
 const entityStorage = new AsyncLocalStorage<EntityContext>();
 
@@ -75,7 +82,7 @@ export class SessionManager {
       stack.push(span);
       ctx.spansByName.set(name, stack);
     } catch (e) {
-      Logger.error(`Failed to register span '${name}':`, e);
+      NetraLogger.error(`Failed to register span '${name}':`, e);
     }
   }
 
@@ -92,7 +99,7 @@ export class SessionManager {
       }
       if (stack.length === 0) ctx.spansByName.delete(name);
     } catch (e) {
-      Logger.error(`Failed to unregister span '${name}':`, e);
+      NetraLogger.error(`Failed to unregister span '${name}':`, e);
     }
   }
 
@@ -163,76 +170,76 @@ export class SessionManager {
     try {
       const span = trace.getActiveSpan();
       if (span?.isRecording()) {
-        span.setAttribute(key, typeof value === "string" ? value : JSON.stringify(value));
+        span.setAttribute(key, typeof value === "string" ? value : safeStringify(value));
       } else {
-        Logger.warn(`setAttributeOnActiveSpan: no recording span for key '${key}'`);
+        NetraLogger.warn(`setAttributeOnActiveSpan: no recording span for key '${key}'`);
       }
     } catch (e) {
-      Logger.error(`Failed to set attribute '${key}' on active span:`, e);
+      NetraLogger.error(`Failed to set attribute '${key}' on active span:`, e);
     }
   }
 
   /**
    * Set input on the currently active span.
-   * Writes to `netra.user.input` so that SpanIOProcessor can promote it
-   * to `input` at span end, giving user-supplied values the highest priority.
+   * Writes to `netra.user.input` which SpanIOProcessor intercepts inline
+   * and writes directly to `input`, taking priority over decorator/instrumentation.
    */
   static setInput(value: any): void {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.input",
-        serializeValue(value, Config.ATTRIBUTE_MAX_LEN),
+        safeStringify(value),
       );
     } catch (e) {
-      Logger.error("setInput failed:", e);
+      NetraLogger.error("setInput failed:", e);
     }
   }
 
   /**
    * Set output on the currently active span.
-   * Writes to `netra.user.output` so that SpanIOProcessor can promote it
-   * to `output` at span end, giving user-supplied values the highest priority.
+   * Writes to `netra.user.output` which SpanIOProcessor intercepts inline
+   * and writes directly to `output`, taking priority over decorator/instrumentation.
    */
   static setOutput(value: any): void {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.output",
-        serializeValue(value, Config.ATTRIBUTE_MAX_LEN),
+        safeStringify(value),
       );
     } catch (e) {
-      Logger.error("setOutput failed:", e);
+      NetraLogger.error("setOutput failed:", e);
     }
   }
 
   /**
    * Set input on the root span of the current trace.
    * Delegates to RootSpanProcessor which owns root span bookkeeping.
-   * Writes to `netra.user.input` so SpanIOProcessor promotes it at span end.
+   * Uses `netra.root.input` for highest priority (overrides even setInput).
    */
   static setRootInput(value: any): void {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
-        "netra.user.input",
-        serializeValue(value, Config.ATTRIBUTE_MAX_LEN),
+        "netra.root.input",
+        safeStringify(value),
       );
     } catch (e) {
-      Logger.error("setRootInput failed:", e);
+      NetraLogger.error("setRootInput failed:", e);
     }
   }
 
   /**
    * Set output on the root span of the current trace.
    * Delegates to RootSpanProcessor which owns root span bookkeeping.
-   * Writes to `netra.user.output` so SpanIOProcessor promotes it at span end.
+   * Uses `netra.root.output` for highest priority (overrides even setOutput).
    */
   static setRootOutput(value: any): void {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
-        "netra.user.output",
-        serializeValue(value, Config.ATTRIBUTE_MAX_LEN),
+        "netra.root.output",
+        safeStringify(value),
       );
     } catch (e) {
-      Logger.error("setRootOutput failed:", e);
+      NetraLogger.error("setRootOutput failed:", e);
     }
   }
 
@@ -257,7 +264,7 @@ export class SessionManager {
         );
       }
     } catch (e) {
-      Logger.error(`setCustomEvent '${name}' failed:`, e);
+      NetraLogger.error(`setCustomEvent '${name}' failed:`, e);
     }
   }
 
@@ -266,8 +273,8 @@ export class SessionManager {
    *
    * Reads and re-serialises the existing JSON array so entries accumulate
    * rather than overwrite — matching the Python SDK's behaviour.
-   * Writes directly to the span's internal attribute store to bypass OTel's
-   * per-attribute length truncation on the final payload.
+   * Uses span.setAttribute so the value flows through the processor pipeline
+   * including the SerializationSpanProcessor for proper truncation.
    */
   static addConversation(
     conversationType: ConversationType,
@@ -275,56 +282,46 @@ export class SessionManager {
     content: string | Record<string, any>,
   ): void {
     if (!role || !content) {
-      Logger.error("addConversation: role and content must be provided");
+      NetraLogger.notice("error", "addConversation: role and content must be provided");
       return;
     }
 
     try {
       const span = trace.getActiveSpan();
       if (!span?.isRecording()) {
-        Logger.warn("addConversation: no active recording span");
+        NetraLogger.warn("addConversation: no active recording span");
         return;
       }
 
-      // Read existing entries from the span's internal attribute store
-      let existing: Array<{
-        type: string;
-        role: string;
-        content: string | Record<string, any>;
-        format: string;
-      }> = [];
+      let existing: ConversationEntry[] = [];
       try {
-        const raw = (span as any)._attributes?.["conversation"];
+        const raw = (span as any).attributes?.["conversation"];
         if (typeof raw === "string") {
           const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) existing = parsed;
+          if (Array.isArray(parsed)) {
+            // Filter out truncation markers injected by the serialization processor
+            existing = parsed.filter(
+              (entry: any) =>
+                !(entry && typeof entry === "object" && entry.__truncated__ === true &&
+                  Object.keys(entry).length === 1),
+            );
+          }
         }
       } catch (e) {
-        Logger.warn("addConversation: failed to parse existing conversation, starting fresh:", e);
+        NetraLogger.warn("addConversation: failed to parse existing conversation, starting fresh:", e);
       }
-
-      const maxLen = Config.CONVERSATION_MAX_LEN;
-      const processedContent =
-        typeof content === "string" ? content.substring(0, maxLen) : content;
 
       existing.push({
         type: conversationType,
         role,
-        content: processedContent,
-        format: typeof processedContent === "string" ? "text" : "json",
+        content,
+        format: typeof content === "string" ? "text" : "json",
       });
 
       const payload = JSON.stringify(existing);
-
-      // Bypass per-attribute truncation by writing to the internal store directly
-      const internalAttrs = (span as any)._attributes;
-      if (internalAttrs && typeof internalAttrs === "object") {
-        internalAttrs["conversation"] = payload;
-      } else {
-        span.setAttribute("conversation", payload);
-      }
+      span.setAttribute("conversation", payload);
     } catch (e) {
-      Logger.error("addConversation failed:", e);
+      NetraLogger.error("addConversation failed:", e);
     }
   }
 }

@@ -1,9 +1,13 @@
-import { AttributeValue, Context, Span } from "@opentelemetry/api";
+import { AttributeValue, Context, Span, TimeInput } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { Logger } from "../logger";
+import { buildMessages, toolCallEntry } from "../instrumentation/message-builder";
+import { NetraLogger } from "../netraLogger";
 
-const _PROMPT_RE = /^gen_ai\.prompts?\.(\d+)\.(role|content)$/;
-const _COMPLETION_RE = /^gen_ai\.completions?\.(\d+)\.(role|content)$/;
+// Failsafe for third-party instrumentations (e.g. Traceloop) that still emit indexed
+// gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* keys. Those keys are folded into the
+// structured `input` / `output` lists and are never written to the span.
+const _INDEXED_MESSAGE_RE = /^gen_ai\.(prompts?|completions?)\.(\d+)\.(.+)$/;
+const _TOOL_CALL_FIELD_RE = /^tool_calls\.(\d+)\.(.+)$/;
 
 const _TRACELOOP_PREFIX = "traceloop.";
 const _NETRA_PREFIX = "netra.";
@@ -16,6 +20,9 @@ const _USAGE_COMPLETION_TOKENS = "gen_ai.usage.completion_tokens";
 const NETRA_USER_INPUT = "netra.user.input";
 const NETRA_USER_OUTPUT = "netra.user.output";
 
+const NETRA_ROOT_INPUT = "netra.root.input";
+const NETRA_ROOT_OUTPUT = "netra.root.output";
+
 const NETRA_ENTITY_INPUT = "netra.entity.input";
 const NETRA_ENTITY_OUTPUT = "netra.entity.output";
 
@@ -23,9 +30,50 @@ const MAX_PARSE_LEN = 1_000_000;
 
 type SetAttributeFn = (key: string, value: AttributeValue) => Span;
 
-function buildMessages(indexMap: Map<number, Record<string, string>>): string {
-  const sorted = Array.from(indexMap.keys()).sort((a, b) => a - b);
-  return JSON.stringify(sorted.map((i) => indexMap.get(i)!));
+/** Message fields folded from indexed keys, by message index. */
+type IndexedMessages = Map<number, Record<string, string>>;
+
+function byIndex<T>(map: Map<number, T>): T[] {
+  return [...map.keys()].sort((a, b) => a - b).map((index) => map.get(index)!);
+}
+
+/**
+ * Serialise folded messages to a JSON array ordered by index.
+ *
+ * Folded `tool_calls.J.*` fields become one tool-call entry each, after the message they belong to.
+ */
+function buildFoldedMessages(indexMap: IndexedMessages): string {
+  const entries: object[] = [];
+  for (const fields of byIndex(indexMap)) {
+    const message: Record<string, string> = {};
+    const toolCalls = new Map<number, Record<string, string>>();
+    for (const [field, value] of Object.entries(fields)) {
+      const toolCallField = _TOOL_CALL_FIELD_RE.exec(field);
+      if (toolCallField) {
+        const callIndex = parseInt(toolCallField[1], 10);
+        toolCalls.set(callIndex, { ...toolCalls.get(callIndex), [toolCallField[2]]: value });
+      } else {
+        message[field] = value;
+      }
+    }
+    if ("content" in message || toolCalls.size === 0) entries.push(message);
+    for (const call of byIndex(toolCalls)) {
+      entries.push(toolCallEntry(call.name ?? "", call.arguments ?? "", call.id));
+    }
+  }
+  return buildMessages(entries);
+}
+
+/** Fold indexed message keys passed at span creation, which bypass the wrapped `setAttribute`. */
+function foldCreationAttributes(span: Span): void {
+  const attrs: Record<string, AttributeValue> | undefined = (span as any).attributes;
+  if (!attrs) return;
+  for (const key of Object.keys(attrs)) {
+    if (!_INDEXED_MESSAGE_RE.test(key)) continue;
+    const value = attrs[key];
+    delete attrs[key];
+    span.setAttribute(key, value);
+  }
 }
 
 function extractTraceloopInput(raw: AttributeValue): string {
@@ -72,59 +120,17 @@ export class SpanIOProcessor implements SpanProcessor {
       if (!("output" in attrs)) {
         span.setAttribute("output", "");
       }
+      if (!("conversation" in attrs)) {
+        span.setAttribute("conversation", JSON.stringify([]));
+      }
       this._wrapSetAttribute(span);
+      foldCreationAttributes(span);
     } catch (e) {
-      Logger.error("SpanIOProcessor.onStart failed:", e);
+      NetraLogger.error("SpanIOProcessor.onStart failed:", e);
     }
   }
 
-  onEnd(span: ReadableSpan): void {
-    try {
-      const attrs =
-        (span as any)._attributes ?? (span as any).attributes;
-      if (!attrs || typeof attrs !== "object") {
-        Logger.debug(
-          "SpanIOProcessor.onEnd: could not access span attributes — OTel SDK internal API may have changed",
-        );
-        return;
-      }
-
-      try {
-        if (NETRA_USER_INPUT in attrs) {
-          const userInput = attrs[NETRA_USER_INPUT];
-          if (!isEmpty(userInput)) {
-            attrs["input"] = userInput;
-          }
-          delete attrs[NETRA_USER_INPUT];
-        }
-      } catch (e) {
-        Logger.warn(
-          "SpanIOProcessor.onEnd: could not promote netra.user.input → input",
-          e,
-        );
-      }
-
-      try {
-        if (NETRA_USER_OUTPUT in attrs) {
-          const userOutput = attrs[NETRA_USER_OUTPUT];
-          if (!isEmpty(userOutput)) {
-            attrs["output"] = userOutput;
-          }
-          delete attrs[NETRA_USER_OUTPUT];
-        }
-      } catch (e) {
-        Logger.warn(
-          "SpanIOProcessor.onEnd: could not promote netra.user.output → output",
-          e,
-        );
-      }
-    } catch (e) {
-      Logger.error(
-        "SpanIOProcessor.onEnd: unexpected error during netra.user promotion",
-        e,
-      );
-    }
-  }
+  onEnd(_span: ReadableSpan): void {}
 
   shutdown(): Promise<void> {
     return Promise.resolve();
@@ -137,99 +143,140 @@ export class SpanIOProcessor implements SpanProcessor {
   private _wrapSetAttribute(span: Span): void {
     const original: SetAttributeFn = span.setAttribute.bind(span);
 
-    let prompts: Map<number, Record<string, string>> | undefined;
-    let completions: Map<number, Record<string, string>> | undefined;
+    const prompts: IndexedMessages = new Map();
+    const completions: IndexedMessages = new Map();
 
     let genAiOwnsInput = false;
     let genAiOwnsOutput = false;
 
+    let userOwnsInput = false;
+    let userOwnsOutput = false;
+    let rootOwnsInput = false;
+    let rootOwnsOutput = false;
+
+    const inputLocked = (): boolean => rootOwnsInput || userOwnsInput;
+
+    const outputLocked = (): boolean => rootOwnsOutput || userOwnsOutput;
+
+    // Folded messages are written when the span ends, so an owned side counts as set.
     const inputIsEmpty = (): boolean =>
-      isEmpty(((span as any).attributes ?? {})["input"]);
+      !genAiOwnsInput && isEmpty(((span as any).attributes ?? {})["input"]);
 
     const outputIsEmpty = (): boolean =>
-      isEmpty(((span as any).attributes ?? {})["output"]);
+      !genAiOwnsOutput && isEmpty(((span as any).attributes ?? {})["output"]);
+
+    const writeFoldedMessages = (): void => {
+      if (genAiOwnsInput && prompts.size > 0 && !inputLocked()) {
+        original("input", buildFoldedMessages(prompts));
+      }
+      if (genAiOwnsOutput && completions.size > 0 && !outputLocked()) {
+        original("output", buildFoldedMessages(completions));
+      }
+    };
 
     const patched = (key: string, value: AttributeValue): Span => {
       try {
-        // 1. gen_ai.prompt(s).N.{role,content} → accumulate into input
-        const promptMatch = _PROMPT_RE.exec(key);
-        if (promptMatch) {
-          original(key, value);
-          const idx = parseInt(promptMatch[1], 10);
-          const field = promptMatch[2];
-          if (!prompts) prompts = new Map();
-          let entry = prompts.get(idx);
-          if (!entry) {
-            entry = {};
-            prompts.set(idx, entry);
+        // Priority 1: netra.root.input/output (setRootInput/setRootOutput)
+        if (key === NETRA_ROOT_INPUT) {
+          rootOwnsInput = true;
+          return original("input", value);
+        }
+        if (key === NETRA_ROOT_OUTPUT) {
+          rootOwnsOutput = true;
+          return original("output", value);
+        }
+
+        // Priority 2: netra.user.input/output (setInput/setOutput)
+        if (key === NETRA_USER_INPUT) {
+          if (!rootOwnsInput) {
+            userOwnsInput = true;
+            return original("input", value);
           }
-          entry[field] = String(value);
-          if (inputIsEmpty() || genAiOwnsInput) {
-            original("input", buildMessages(prompts));
-            genAiOwnsInput = true;
+          return span;
+        }
+        if (key === NETRA_USER_OUTPUT) {
+          if (!rootOwnsOutput) {
+            userOwnsOutput = true;
+            return original("output", value);
           }
           return span;
         }
 
-        // 2. gen_ai.completion(s).N.{role,content} → accumulate into output
-        const completionMatch = _COMPLETION_RE.exec(key);
-        if (completionMatch) {
-          original(key, value);
-          const idx = parseInt(completionMatch[1], 10);
-          const field = completionMatch[2];
-          if (!completions) completions = new Map();
-          let entry = completions.get(idx);
-          if (!entry) {
-            entry = {};
-            completions.set(idx, entry);
+        // Priority 3: direct "input"/"output" (decorator auto-capture).
+        // An explicit write wins over messages folded from indexed keys.
+        if (key === "input") {
+          if (!inputLocked()) {
+            genAiOwnsInput = false;
+            return original("input", value);
           }
-          entry[field] = String(value);
-          if (outputIsEmpty() || genAiOwnsOutput) {
-            original("output", buildMessages(completions));
-            genAiOwnsOutput = true;
+          return span;
+        }
+        if (key === "output") {
+          if (!outputLocked()) {
+            genAiOwnsOutput = false;
+            return original("output", value);
           }
           return span;
         }
 
-        // 3. traceloop.entity.input → extract inputs → set input
+        // Priority 4: gen_ai / traceloop instrumentation
+
+        // 1. gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* → fold into input / output,
+        // written when the span ends. The indexed key itself is never written.
+        const indexedMatch = _INDEXED_MESSAGE_RE.exec(key);
+        if (indexedMatch) {
+          const [, kind, index, field] = indexedMatch;
+          const isPrompt = kind.startsWith("prompt");
+          const messages = isPrompt ? prompts : completions;
+          const idx = parseInt(index, 10);
+          messages.set(idx, { ...messages.get(idx), [field]: String(value) });
+          if (isPrompt) {
+            genAiOwnsInput ||= !inputLocked() && inputIsEmpty();
+          } else {
+            genAiOwnsOutput ||= !outputLocked() && outputIsEmpty();
+          }
+          return span;
+        }
+
+        // 2. traceloop.entity.input → extract inputs → set input
         if (key === "traceloop.entity.input") {
-          if (inputIsEmpty()) {
+          if (!inputLocked() && inputIsEmpty()) {
             original("input", extractTraceloopInput(value));
           }
           return span;
         }
 
-        // 4. traceloop.entity.output → extract outputs → set output
+        // 3. traceloop.entity.output → extract outputs → set output
         if (key === "traceloop.entity.output") {
-          if (outputIsEmpty()) {
+          if (!outputLocked() && outputIsEmpty()) {
             original("output", extractTraceloopOutput(value));
           }
           return span;
         }
 
-        // 5. netra.entity.input → extract inputs → set input (LangGraph)
+        // 4. netra.entity.input → extract inputs → set input (LangGraph)
         if (key === NETRA_ENTITY_INPUT) {
-          if (inputIsEmpty()) {
+          if (!inputLocked() && inputIsEmpty()) {
             original("input", extractTraceloopInput(value));
           }
           return span;
         }
 
-        // 6. netra.entity.output → extract outputs → set output (LangGraph)
+        // 5. netra.entity.output → extract outputs → set output (LangGraph)
         if (key === NETRA_ENTITY_OUTPUT) {
-          if (outputIsEmpty()) {
+          if (!outputLocked() && outputIsEmpty()) {
             original("output", extractTraceloopOutput(value));
           }
           return span;
         }
 
-        // 7. Other traceloop.* → remap to netra.*
+        // 6. Other traceloop.* → remap to netra.*
         if (key.startsWith(_TRACELOOP_PREFIX)) {
           const newKey = _NETRA_PREFIX + key.slice(_TRACELOOP_PREFIX.length);
           return original(newKey, value);
         }
 
-        // 8. gen_ai.usage token aliasing
+        // 7. gen_ai.usage token aliasing
         if (key === _USAGE_INPUT_TOKENS) {
           return original(_USAGE_PROMPT_TOKENS, value);
         }
@@ -237,10 +284,20 @@ export class SpanIOProcessor implements SpanProcessor {
           return original(_USAGE_COMPLETION_TOKENS, value);
         }
 
+        // 8. db.statement → input (DB instrumentations: TypeORM, etc.)
+        // Keep db.statement; never map into output.
+        if (key === "db.statement") {
+          original(key, value);
+          if (!inputLocked() && inputIsEmpty() && !isEmpty(value)) {
+            original("input", typeof value === "string" ? value : String(value));
+          }
+          return span;
+        }
+
         // 9. Pass through
         return original(key, value);
       } catch (e) {
-        Logger.debug(`SpanIOProcessor: error processing key=${key}`, e);
+        NetraLogger.debug(`SpanIOProcessor: error processing key=${key}`, e);
         try {
           return original(key, value);
         } catch {
@@ -250,5 +307,19 @@ export class SpanIOProcessor implements SpanProcessor {
     };
 
     (span as any).setAttribute = patched;
+
+    const originalEnd = span.end.bind(span);
+    (span as any).end = (endTime?: TimeInput): void => {
+      try {
+        writeFoldedMessages();
+      } catch (e) {
+        NetraLogger.debug("SpanIOProcessor: error writing folded messages", e);
+      } finally {
+        // Release the uncut messages; the span may wait a while to be exported.
+        prompts.clear();
+        completions.clear();
+      }
+      originalEnd(endTime);
+    };
   }
 }

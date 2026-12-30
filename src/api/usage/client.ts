@@ -3,7 +3,7 @@
  */
 
 import { Config } from "../../config";
-import { Logger } from "../../logger";
+import { NetraLogger } from "../../netraLogger";
 import { NetraHttpClient } from "../http-client";
 
 export class UsageHttpClient extends NetraHttpClient {
@@ -17,7 +17,7 @@ export class UsageHttpClient extends NetraHttpClient {
     endTime?: string
   ): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.usage: Usage client is not initialized; cannot fetch session usage '${sessionId}'`
       );
       return {};
@@ -27,7 +27,7 @@ export class UsageHttpClient extends NetraHttpClient {
     if (startTime) params.startTime = startTime;
     if (endTime) params.endTime = endTime;
 
-    const response = await this.get(`/usage/sessions/${sessionId}`, params);
+    const response = await this.get(this.path`/usage/sessions/${sessionId}`, params);
     return this.extractData(response, {});
   }
 
@@ -37,7 +37,7 @@ export class UsageHttpClient extends NetraHttpClient {
     endTime?: string
   ): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.usage: Usage client is not initialized; cannot fetch tenant usage '${tenantId}'`
       );
       return {};
@@ -47,7 +47,7 @@ export class UsageHttpClient extends NetraHttpClient {
     if (startTime) params.startTime = startTime;
     if (endTime) params.endTime = endTime;
 
-    const response = await this.get(`/usage/tenants/${tenantId}`, params);
+    const response = await this.get(this.path`/usage/tenants/${tenantId}`, params);
     return this.extractData(response, {});
   }
 
@@ -65,7 +65,7 @@ export class UsageHttpClient extends NetraHttpClient {
     sortOrder?: string;
   }): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error("netra.usage: Usage client is not initialized; cannot list traces");
+      NetraLogger.notice("error", "netra.usage: Usage client is not initialized; cannot list traces");
       return {};
     }
 
@@ -126,7 +126,7 @@ export class UsageHttpClient extends NetraHttpClient {
     spanName?: string;
   }): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.usage: Usage client is not initialized; cannot list spans for trace '${params.traceId}'`
       );
       return {};
@@ -139,7 +139,7 @@ export class UsageHttpClient extends NetraHttpClient {
     if (params.spanName !== undefined) queryParams.spanName = params.spanName;
 
     const response = await this.get(
-      `/sdk/traces/${params.traceId}/spans`,
+      this.path`/sdk/traces/${params.traceId}/spans`,
       queryParams
     );
     return response.ok ? response.data : {};

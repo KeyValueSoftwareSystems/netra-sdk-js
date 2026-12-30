@@ -1,6 +1,7 @@
 import axios, { AxiosInstance, AxiosResponse, AxiosError } from "axios";
 import { Config } from "../config";
-import { Logger } from "../logger";
+import { NetraLogger } from "../netraLogger";
+import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
 import { ConversationResponse, SimulationItem } from "./models";
 import { parseFiles } from "./utils";
@@ -9,11 +10,11 @@ const LOG_PREFIX = "netra.simulation";
 const DEFAULT_TIMEOUT = 10000; // 10 seconds in milliseconds
 
 /**
- * Result from creating a simulation run.
+ * Result from initializing a simulation run (two-phase flow).
  */
-export interface CreateRunResult {
+export interface InitializeRunResult {
     runId: string;
-    simulationItems: SimulationItem[];
+    items: Array<{ runItemId: string; datasetItemId: string }>;
 }
 
 /**
@@ -32,7 +33,8 @@ export class SimulationHttpClient {
     private _createClient(config: Config): AxiosInstance | null {
         const endpoint = (config.otlpEndpoint || "").trim();
         if (!endpoint) {
-            Logger.error(`${LOG_PREFIX}: NETRA_OTLP_ENDPOINT is required`);
+            // Debug only: init already shows one MISSING_ENDPOINT_NOTICE covering API calls.
+            NetraLogger.debug(`${LOG_PREFIX}: NETRA_OTLP_ENDPOINT is required`);
             return null;
         }
 
@@ -60,7 +62,7 @@ export class SimulationHttpClient {
 
             return instance;
         } catch (error) {
-            Logger.error(`${LOG_PREFIX}: Failed to create HTTP client:`, error);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Failed to create HTTP client:`, error);
             return null;
         }
     }
@@ -98,7 +100,7 @@ export class SimulationHttpClient {
 
         const timeout = parseFloat(timeoutStr);
         if (isNaN(timeout)) {
-            Logger.warn(
+            NetraLogger.notice("warn",
                 `${LOG_PREFIX}: Invalid timeout '${timeoutStr}', using default ${DEFAULT_TIMEOUT}ms`,
             );
             return DEFAULT_TIMEOUT;
@@ -108,69 +110,109 @@ export class SimulationHttpClient {
     }
 
     /**
-     * Create a new simulation run for the specified dataset.
+     * Initialize a simulation run without generating first user messages.
+     *
+     * Used in the two-phase flow so that beforeAll/before hooks can run
+     * before any LLM spend.
      */
-    async createRun(
+    async initializeRun(
         name: string,
         datasetId: string,
         context?: Record<string, any>,
-    ): Promise<CreateRunResult | null> {
+        hooksMeta?: Record<string, any> | null,
+    ): Promise<InitializeRunResult | null> {
         if (!this.client) {
-            Logger.error(`${LOG_PREFIX}: Client not initialized`);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Client not initialized`);
             return null;
         }
 
         try {
-            const url = "/evaluations/test_run/multi-turn";
-            const payload = {
+            const url = "/evaluations/test_run/multi-turn/initialize";
+            const payload: Record<string, any> = {
                 name,
                 datasetId,
                 context: context || {},
             };
+            if (hooksMeta) {
+                payload.lifecycleHooks = hooksMeta;
+            }
 
             const response: AxiosResponse = await this.client.post(url, payload);
             const data = response.data;
 
             const responseData = data.data || {};
-            const userMessages = responseData.userMessages || [];
+            const items = responseData.items || [];
 
-            if (userMessages.length === 0) {
-                Logger.warn(`${LOG_PREFIX}: No user messages returned from create_run`);
+            if (items.length === 0) {
+                NetraLogger.warn(`${LOG_PREFIX}: No items returned from initialize_run`);
                 return null;
             }
 
             const runId = responseData.id || "";
-            const simulationItems: SimulationItem[] = userMessages.map(
-                (msg: any) => ({
-                    runItemId: msg.testRunItemId || "",
-                    message: msg.userMessage || "",
-                    turnId: msg.turnId || "",
-                    files: parseFiles(msg.attachments),
-                }),
-            );
-
             return {
                 runId,
-                simulationItems,
+                items: items.map((item: any) => ({
+                    runItemId: item.testRunItemId || "",
+                    datasetItemId: item.datasetItemId || "",
+                })),
             };
         } catch (error) {
             const errorMsg = this._extractErrorMessage(error);
-            Logger.error(`${LOG_PREFIX}: Failed to create simulation run:`, errorMsg);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Failed to initialize run:`, errorMsg);
+            return null;
+        }
+    }
+
+    /**
+     * Generate the first user message for a single test run item.
+     *
+     * Used in the two-phase flow after hooks have been executed.
+     */
+    async generateFirstTurn(
+        runId: string,
+        runItemId: string,
+    ): Promise<SimulationItem | null> {
+        if (!this.client) {
+            NetraLogger.notice("error", `${LOG_PREFIX}: Client not initialized`);
+            return null;
+        }
+
+        try {
+            const url = apiPath`/evaluations/run/${runId}/item/${runItemId}/first-turn`;
+            const response: AxiosResponse = await this.client.post(url, {});
+            const data = response.data;
+
+            const responseData = data.data || {};
+            return {
+                runItemId,
+                datasetItemId: responseData.datasetItemId || "",
+                message: responseData.userMessage || "",
+                turnId: responseData.turnId || "",
+                files: parseFiles(responseData.attachments),
+            };
+        } catch (error) {
+            const errorMsg = this._extractErrorMessage(error);
+            NetraLogger.notice("error",
+                `${LOG_PREFIX}: Failed to generate first turn for item ${runItemId}:`,
+                errorMsg,
+            );
             return null;
         }
     }
 
     /**
      * Send a conversation turn to the backend and get the next response.
+     * `output` holds optional structured fields stored on agentResponse next to `message`.
      */
     async triggerConversation(
         message: string,
         turnId: string,
         sessionId: string,
         traceId: string,
+        output?: Record<string, unknown>,
     ): Promise<ConversationResponse | null> {
         if (!this.client) {
-            Logger.error(`${LOG_PREFIX}: Client not initialized`);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Client not initialized`);
             return null;
         }
 
@@ -178,7 +220,7 @@ export class SimulationHttpClient {
             const url = "/evaluations/turn/agent-response";
             const payload = {
                 turnId,
-                agentResponse: { message },
+                agentResponse: { ...(output ?? {}), message },
                 sessionId,
                 traceId,
             };
@@ -198,7 +240,7 @@ export class SimulationHttpClient {
 
             const userMessages = responseData.userMessages || [];
             if (userMessages.length === 0) {
-                Logger.warn(`${LOG_PREFIX}: No user messages in continue response`);
+                NetraLogger.warn(`${LOG_PREFIX}: No user messages in continue response`);
                 return null;
             }
 
@@ -212,28 +254,43 @@ export class SimulationHttpClient {
             };
         } catch (error) {
             const errorMsg = this._extractErrorMessage(error);
-            Logger.error(`${LOG_PREFIX}: Failed to trigger conversation:`, errorMsg);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Failed to trigger conversation:`, errorMsg);
             return null;
         }
     }
 
     /**
      * Report a task execution failure to the backend.
+     *
+     * @param runId - Identifier of the run.
+     * @param runItemId - Identifier of the run item.
+     * @param error - Error message describing the failure.
+     * @param status - The run status to set on the item. Use `"prescript_failed"`
+     *   when the failure originated from a beforeAll or before hook, or
+     *   `"postscript_failed"` when an after/afterEach/afterAll hook failed on an
+     *   otherwise successful item. Callers must not overwrite an existing real
+     *   failure (e.g. `failed` / `prescript_failed`) with `postscript_failed`.
+     *   Defaults to `"failed"`.
      */
-    async reportFailure(runId: string, runItemId: string, error: string): Promise<void> {
+    async reportFailure(
+        runId: string,
+        runItemId: string,
+        error: string,
+        status: string = "failed",
+    ): Promise<void> {
         if (!this.client) {
-            Logger.error(`${LOG_PREFIX}: Client not initialized`);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Client not initialized`);
             return;
         }
 
         try {
-            const url = `/evaluations/run/${runId}/item/${runItemId}/status`;
-            const payload = { status: "failed", failureReason: error };
+            const url = apiPath`/evaluations/run/${runId}/item/${runItemId}/status`;
+            const payload = { status, failureReason: error };
             await this.client.patch(url, payload);
-            Logger.info(`${LOG_PREFIX}: Reported failure - ${error}`);
+            NetraLogger.info(`${LOG_PREFIX}: Reported failure - ${error}`);
         } catch (err) {
             const errorMsg = this._extractErrorMessage(err);
-            Logger.error(`${LOG_PREFIX}: Failed to report failure:`, errorMsg);
+            NetraLogger.notice("error", `${LOG_PREFIX}: Failed to report failure:`, errorMsg);
         }
     }
 
@@ -242,26 +299,26 @@ export class SimulationHttpClient {
      */
     async postRunStatus(runId: string, status: string): Promise<any> {
         if (!this.client) {
-            Logger.error(
+            NetraLogger.notice("error",
                 `${LOG_PREFIX}: Client not initialized; cannot post run status`,
             );
             return { success: false };
         }
 
         try {
-            const url = `/evaluations/run/${runId}/status`;
+            const url = apiPath`/evaluations/run/${runId}/status`;
             const payload = { status };
             const response: AxiosResponse = await this.client.post(url, payload);
             const data = response.data;
 
             if (data && typeof data === "object" && "data" in data) {
-                Logger.info(`${LOG_PREFIX}: Completed test run successfully`);
+                NetraLogger.info(`${LOG_PREFIX}: Completed test run successfully`);
                 return data.data || {};
             }
             return data;
         } catch (error) {
             const errorMsg = this._extractErrorMessage(error);
-            Logger.error(
+            NetraLogger.notice("error",
                 `${LOG_PREFIX}: Failed to post run status for run '${runId}':`,
                 errorMsg,
             );

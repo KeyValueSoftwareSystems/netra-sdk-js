@@ -11,7 +11,7 @@
 import { context, Context, propagation, Span } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { Config } from "../config";
-import { Logger } from "../logger";
+import { NetraLogger } from "../netraLogger";
 import { SessionManager } from "../session-manager";
 
 /**
@@ -70,7 +70,7 @@ function safeEnterWith(newContext: Context): void {
     return;
   }
 
-  Logger.warn("SessionSpanProcessor: enterWith not available on context manager; baggage will not propagate.");
+  NetraLogger.warn("SessionSpanProcessor: enterWith not available on context manager; baggage will not propagate.");
 }
 
 /**
@@ -124,7 +124,7 @@ export function clearSessionBaggage(): void {
     const newContext = propagation.setBaggage(context.active(), emptyBaggage);
     safeEnterWith(newContext);
   } catch (e) {
-    Logger.warn("SessionSpanProcessor: Failed to clear baggage:", e);
+    NetraLogger.warn("SessionSpanProcessor: Failed to clear baggage:", e);
   }
 }
 
@@ -144,10 +144,6 @@ export class SessionSpanProcessor implements SpanProcessor {
       span.setAttribute("library.name", Config.LIBRARY_NAME);
       span.setAttribute("library.version", Config.LIBRARY_VERSION);
       span.setAttribute("sdk.name", Config.SDK_NAME);
-      // Intentional: set per-span in addition to OTEL_RESOURCE_ATTRIBUTES
-      // because this processor may be added to a pre-existing TracerProvider
-      // whose Resource was already frozen without these attributes.
-      span.setAttribute("deployment.environment", this.environment);
 
       // Get baggage from the parent context (or current if not provided)
       const ctxToUse = parentContext || context.active();
@@ -185,7 +181,7 @@ export class SessionSpanProcessor implements SpanProcessor {
         span.setAttribute(attrKey, attrValue);
       }
     } catch (e) {
-      Logger.error("SessionSpanProcessor: Error setting span attributes:", e);
+      NetraLogger.error("SessionSpanProcessor: Error setting span attributes:", e);
     }
   }
 

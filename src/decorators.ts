@@ -4,11 +4,11 @@
 
 import { context, trace, Span, SpanStatusCode } from "@opentelemetry/api";
 import { Config } from "./config";
-import { Logger } from "./logger";
+import { NetraLogger } from "./netraLogger";
 import { SessionManager } from "./session-manager";
 import { SpanType, DecoratorOptions } from "./types";
 import { wrapResponse } from "./utils/response-handler";
-import { safeStringify, serializeValue } from "./utils/serialization";
+import { safeStringify } from "./utils/serialization";
 
 type AnyFunction = (...args: any[]) => any;
 type AsyncFunction = (...args: any[]) => Promise<any>;
@@ -33,7 +33,7 @@ function spanHasOutput(span: Span): boolean {
       if (attrs && typeof attrs === "object" && attrs["output"]) return true;
     }
   } catch (e) {
-    Logger.warn("spanHasOutput: error inspecting span attributes:", e);
+    NetraLogger.warn("spanHasOutput: error inspecting span attributes:", e);
   }
   return false;
 }
@@ -41,15 +41,15 @@ function spanHasOutput(span: Span): boolean {
 function addInputAttributes(span: Span, args: any[], entityType: string): void {
   span.setAttribute(`${Config.LIBRARY_NAME}.entity.type`, entityType);
   if (args.length > 0) {
-    span.setAttribute("input", safeStringify(args, Config.ATTRIBUTE_MAX_LEN));
+    span.setAttribute("input", safeStringify(args));
   }
 }
 
 function addOutputAttributes(span: Span, result: any): void {
   // Skip if the user already set output explicitly inside the decorated function
-  if (spanHasOutput(span)) return;
+  if (result === undefined || spanHasOutput(span)) return;
   try {
-    span.setAttribute("output", serializeValue(result, Config.ATTRIBUTE_MAX_LEN));
+    span.setAttribute("output", safeStringify(result));
   } catch (e) {
     span.setAttribute("output_error", String(e));
   }

@@ -3,8 +3,8 @@
  */
 
 import { Config } from "../../config";
-import { Logger } from "../../logger";
-import { NetraHttpClient } from "../http-client";
+import { NetraLogger } from "../../netraLogger";
+import { HttpResponse, NetraHttpClient } from "../http-client";
 import { EntryStatus, EvaluationScore, RunStatus } from "./models";
 
 export class EvaluationHttpClient extends NetraHttpClient {
@@ -17,13 +17,13 @@ export class EvaluationHttpClient extends NetraHttpClient {
    */
   async getDataset(datasetId: string): Promise<any[]> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.evaluation: Evaluation client is not initialized; cannot fetch dataset '${datasetId}'`,
       );
       return [];
     }
 
-    const response = await this.get(`/evaluations/dataset/${datasetId}`);
+    const response = await this.get(this.path`/evaluations/dataset/${datasetId}`);
     return this.extractData(response, []);
   }
 
@@ -36,7 +36,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
     evaluatorsConfig?: Record<string, any>[],
   ): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.evaluation: Evaluation client is not initialized; cannot create run for dataset '${datasetId}'`,
       );
       return { success: false };
@@ -57,14 +57,14 @@ export class EvaluationHttpClient extends NetraHttpClient {
   }
 
   /**
-   * Create an empty dataset and return backend data
+   * Create an empty dataset and return backend data, or null on failure
    */
-  async createDataset(name: string, tags?: string[]): Promise<any> {
+  async createDataset(name: string, tags?: string[]): Promise<Record<string, any> | null> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot create dataset",
       );
-      return { success: false };
+      return null;
     }
 
     const payload = {
@@ -73,38 +73,59 @@ export class EvaluationHttpClient extends NetraHttpClient {
     };
 
     const response = await this.post("/evaluations/dataset", payload);
-    
-    if (!response.ok) {
-      return { success: false };
-    }
-
-    return this.extractData(response, { success: false });
+    return this.extractCreatedRecord(response, "Failed to create dataset");
   }
 
   /**
-   * Add a single item to an existing dataset
+   * Add a single item to an existing dataset and return backend data, or null on failure
    */
   async addDatasetItem(
     datasetId: string,
     itemPayload: Record<string, any>,
-  ): Promise<any> {
+  ): Promise<Record<string, any> | null> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.evaluation: Evaluation client is not initialized; cannot add item to dataset '${datasetId}'`,
       );
-      return { success: false };
+      return null;
     }
 
     const response = await this.post(
-      `/evaluations/dataset/${datasetId}/items`,
+      this.path`/evaluations/dataset/${datasetId}/items`,
       itemPayload,
     );
+    return this.extractCreatedRecord(
+      response,
+      `Failed to add item to dataset '${datasetId}'`,
+    );
+  }
 
+  /**
+   * Return the record in the response's `data`, or null (and log) when the
+   * request failed or `data` is missing or empty
+   */
+  private extractCreatedRecord(
+    response: HttpResponse,
+    failureMessage: string,
+  ): Record<string, any> | null {
     if (!response.ok) {
-      return { success: false };
+      // Status 0 means no usable response, which the base client already logged.
+      if (response.status !== 0) {
+        const reason =
+          response.data?.error?.message ?? `HTTP ${response.status}`;
+        NetraLogger.notice("error", `netra.evaluation: ${failureMessage}: ${reason}`);
+      }
+      return null;
     }
 
-    return this.extractData(response, { success: false });
+    const record = response.data?.data;
+    if (!record || typeof record !== "object" || Object.keys(record).length === 0) {
+      NetraLogger.notice("error",
+        `netra.evaluation: ${failureMessage}: response has no data`,
+      );
+      return null;
+    }
+    return record;
   }
 
   /**
@@ -114,29 +135,29 @@ export class EvaluationHttpClient extends NetraHttpClient {
    */
   async getRunResults(runId: string): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot fetch run",
       );
       return { success: false };
     }
 
     try {
-      const response = await this.get(`/evaluations/run/${runId}`);
+      const response = await this.get(this.path`/evaluations/run/${runId}`);
       if (!response.ok) {
         const errorMessage =
           response.data?.error?.message ?? "Unknown error";
-        Logger.error(
+        NetraLogger.notice("error",
           `netra.evaluation: Failed to fetch run results for run '${runId}': ${errorMessage}`,
         );
         return null;
       }
       const data = this.extractData(response, null);
       if (data !== null) {
-        Logger.info("netra.evaluation: Run fetched successfully");
+        NetraLogger.info("netra.evaluation: Run fetched successfully");
       }
       return data;
     } catch {
-      Logger.error(
+      NetraLogger.notice("error",
         `netra.evaluation: Failed to fetch run results for run '${runId}'`,
       );
       return null;
@@ -148,13 +169,13 @@ export class EvaluationHttpClient extends NetraHttpClient {
    */
   async postRunItem(runId: string, payload: Record<string, any>): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot post run item",
       );
       return { success: false };
     }
 
-    const response = await this.post(`/evaluations/run/${runId}/item`, payload);
+    const response = await this.post(this.path`/evaluations/run/${runId}/item`, payload);
 
     if (!response.ok) {
       return { success: false };
@@ -179,7 +200,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
     evaluatorResults: Array<Record<string, any>>,
   ): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot submit local evaluations",
       );
       return { success: false };
@@ -187,7 +208,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
 
     const payload = { evaluatorResults };
     const response = await this.post(
-      `/evaluations/run/${runId}/item/${testRunItemId}/local-evaluations`,
+      this.path`/evaluations/run/${runId}/item/${testRunItemId}/local-evaluations`,
       payload,
     );
 
@@ -203,7 +224,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
    */
   async postRunStatus(runId: string, status: string): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot post run status",
       );
       return { success: false };
@@ -211,7 +232,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
 
     const payload = { status };
     const response = await this.post(
-      `/evaluations/run/${runId}/status`,
+      this.path`/evaluations/run/${runId}/status`,
       payload,
     );
 
@@ -221,7 +242,7 @@ export class EvaluationHttpClient extends NetraHttpClient {
 
     const data = this.extractData(response, { success: false });
     if (data && typeof data === "object") {
-      Logger.info("netra.evaluation: Completed test run successfully");
+      NetraLogger.info("netra.evaluation: Completed test run successfully");
     }
     return data;
   }
@@ -231,14 +252,14 @@ export class EvaluationHttpClient extends NetraHttpClient {
    */
   async getSpanById(spanId: string): Promise<any> {
     if (!this.isInitialized()) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Evaluation client is not initialized; cannot get span",
       );
       return null;
     }
 
     try {
-      const response = await this.get(`sdk/traces/spans/${spanId}`);
+      const response = await this.get(this.path`sdk/traces/spans/${spanId}`);
       if (!response.ok) {
         return null;
       }

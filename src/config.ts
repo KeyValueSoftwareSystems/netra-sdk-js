@@ -2,8 +2,11 @@
  * Configuration management for Netra SDK
  */
 
-import { Logger } from "./logger";
+import { NetraLogger } from "./netraLogger";
 import { SDK_VERSION } from "./version";
+
+// The only header the Netra backend's API-key guard reads. Lowercase, for case-insensitive matching.
+const NETRA_API_KEY_HEADER = "x-api-key";
 
 export interface NetraConfig {
   appName?: string;
@@ -11,14 +14,44 @@ export interface NetraConfig {
   disableBatch?: boolean;
   traceContent?: boolean;
   debugMode?: boolean;
-  enableRootSpan?: boolean;
   resourceAttributes?: Record<string, any>;
   environment?: string;
   enableScrubbing?: boolean;
   blockedSpans?: string[];
   instruments?: Set<NetraInstruments>;
   blockInstruments?: Set<NetraInstruments>;
+  /**
+   * Set of instruments allowed to produce root-level spans. Independent of
+   * `instruments`. Defaults to `DEFAULT_INSTRUMENTS_FOR_ROOT` when omitted.
+   *
+   * When a root span comes from an instrumentation outside this set, only that
+   * span is dropped — its children are reparented onto its parent (a true
+   * root's children become the new roots). The peel then repeats: if a promoted
+   * child is itself from a non-root instrumentation it is dropped too,
+   * recursively, until a surviving span is reached (an allowed instrument, a
+   * Netra decorator / manual span, or any non-instrumentation span). This keeps
+   * LLM/vector spans that originate under an unwanted server root (e.g.
+   * Express/HTTP) without emitting the server span itself. A span whose parent
+   * link is remote (cross-process) is kept as a root so an upstream distributed
+   * trace is not severed.
+   *
+   * Pass a set containing `NetraInstruments.ALL` to allow all instrumentations
+   * to produce root spans (legacy behaviour).
+   */
   rootInstruments?: Set<NetraInstruments>;
+  /**
+   * Register process hooks (`SIGINT`, `SIGTERM`, `uncaughtException`,
+   * `beforeExit`) that flush pending spans when the process is going away.
+   * The hooks never exit the process themselves while the application has
+   * its own handlers for the same event. Defaults to `true`; set to `false`
+   * to manage shutdown yourself via `Netra.shutdown()`.
+   *
+   * This covers the span-flushing hooks only. A simulation run still registers
+   * short-lived exit hooks of its own so an interrupted run is marked `failed`
+   * instead of being left `running`; those are removed when the run ends and
+   * likewise never override an application that handles the event itself.
+   */
+  registerShutdownHooks?: boolean;
 }
 
 export enum NetraInstruments {
@@ -38,6 +71,7 @@ export enum NetraInstruments {
   VERTEX_AI = "vertexai",
   TOGETHER = "together",
   ANTHROPIC = "anthropic",
+  TYPESAFE = "typesafe",
 
   // AI Frameworks
   LANGCHAIN = "langchain",
@@ -75,6 +109,7 @@ export const DEFAULT_INSTRUMENTS_FOR_ROOT: Set<NetraInstruments> = new Set([
   NetraInstruments.GOOGLE_GENERATIVE_AI,
   NetraInstruments.VERTEX_AI,
   NetraInstruments.TOGETHER,
+  NetraInstruments.TYPESAFE,
   // AI frameworks
   NetraInstruments.LANGCHAIN,
   NetraInstruments.LANGGRAPH,
@@ -106,15 +141,27 @@ export class Config {
   static readonly LIBRARY_NAME = "netra";
   static readonly LIBRARY_VERSION = SDK_VERSION;
   static readonly TRIAL_BLOCK_DURATION_SECONDS = 900; // 15 minutes
-  static readonly ATTRIBUTE_MAX_LEN = parseInt(
-    process.env.NETRA_ATTRIBUTE_MAX_LEN || "50000",
-  );
-  static readonly CONVERSATION_MAX_LEN = parseInt(
-    process.env.NETRA_CONVERSATION_CONTENT_MAX_LEN || "50000",
-  );
-  static readonly SPAN_ATTRIBUTE_MAX_SIZE = parseInt(
-    process.env.NETRA_SPAN_ATTRIBUTE_MAX_SIZE || "30000",
-  );
+
+  // Root-span attribute marking traces produced by evaluation/simulation runs
+  // so the FE/BE can distinguish them from normal workflow invocations.
+  static readonly TRACE_ORIGIN_KEY = "netra.trace.origin";
+  static readonly TRACE_ORIGIN_EVALUATION = "evaluation";
+
+  private static _spanAttributeMaxSize: number | undefined;
+
+  /**
+   * Lazily reads NETRA_SPAN_ATTRIBUTE_MAX_SIZE from process.env on first
+   * access so that env vars set before Netra.init() (via dotenv, shell
+   * export, Docker, etc.) are always respected regardless of import order.
+   */
+  static get SPAN_ATTRIBUTE_MAX_SIZE(): number {
+    if (Config._spanAttributeMaxSize === undefined) {
+      Config._spanAttributeMaxSize = parseInt(
+        process.env.NETRA_SPAN_ATTRIBUTE_MAX_SIZE || "30000",
+      );
+    }
+    return Config._spanAttributeMaxSize;
+  }
 
   appName: string;
   otlpEndpoint?: string;
@@ -123,7 +170,6 @@ export class Config {
   disableBatch: boolean;
   traceContent: boolean;
   debugMode: boolean;
-  enableRootSpan: boolean;
   enableScrubbing: boolean;
   environment: string;
   resourceAttributes: Record<string, any>;
@@ -147,11 +193,6 @@ export class Config {
     this.debugMode = this._getBoolConfig(
       config.debugMode,
       "NETRA_DEBUG",
-      false,
-    );
-    this.enableRootSpan = this._getBoolConfig(
-      config.enableRootSpan,
-      "NETRA_ENABLE_ROOT_SPAN",
       false,
     );
     this.enableScrubbing = this._getBoolConfig(
@@ -216,17 +257,29 @@ export class Config {
     return result;
   }
 
+  /**
+   * Warn when a Netra endpoint has no API key. The key counts as present when
+   * it is set via NETRA_API_KEY or already passed as an `x-api-key` header
+   * (through `headers` or NETRA_HEADERS); header names match case-insensitively.
+   */
   private _validateApiKey(): void {
     if (
-      this.otlpEndpoint &&
-      this.otlpEndpoint.toLowerCase().includes("getnetra") &&
-      !this.apiKey
+      !this.otlpEndpoint ||
+      !this.otlpEndpoint.toLowerCase().includes("getnetra") ||
+      this.apiKey
     ) {
-      Logger.error(
-        "Error: Missing Netra API key, go to netra dashboard to create one",
-      );
-      Logger.error("Set the NETRA_API_KEY environment variable to the key");
+      return;
     }
+    const hasApiKeyHeader = Object.keys(this.headers).some(
+      (name) => name.toLowerCase() === NETRA_API_KEY_HEADER,
+    );
+    if (hasApiKeyHeader) {
+      return;
+    }
+    NetraLogger.notice("error",
+      "NETRA_API_KEY is not set, so Netra will reject the traces this app sends. " +
+        "Fix: create an API key in the Netra dashboard and set NETRA_API_KEY to it.",
+    );
   }
 
   private _setupAuthentication(): void {
@@ -275,7 +328,7 @@ export class Config {
     try {
       return JSON.parse(envRa);
     } catch (e) {
-      Logger.warn(`Failed to parse NETRA_RESOURCE_ATTRS: ${e}`);
+      NetraLogger.notice("warn", `Failed to parse NETRA_RESOURCE_ATTRS: ${e}`);
       return {};
     }
   }

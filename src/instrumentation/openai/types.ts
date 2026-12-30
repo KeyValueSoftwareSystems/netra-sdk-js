@@ -1,6 +1,6 @@
 import { Tracer, TracerProvider } from "@opentelemetry/api";
 
-export type OpenAIRequestType = "chat" | "embedding" | "response";
+export type OpenAIRequestType = "chat" | "embedding" | "response" | "decision";
 
 export interface Message {
   role: string;
@@ -17,7 +17,9 @@ export type WrapperFn = (
 export type StreamResponse = {
   choices: Array<Record<string, unknown>>;
   model: string;
+  id?: string;
   usage?: unknown;
+  incomplete_details?: unknown;
 };
 
 export interface InstrumentorOptions {

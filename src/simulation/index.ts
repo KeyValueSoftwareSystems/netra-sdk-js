@@ -4,7 +4,16 @@
 
 export { Simulation } from "./api";
 export type { SimulationOptions } from "./api";
-export type { CreateRunResult } from "./client";
+export type { InitializeRunResult } from "./client";
+export {
+    type AfterAllFn,
+    type AfterEachFn,
+    type AfterFn,
+    type BeforeAllFn,
+    type BeforeEachFn,
+    type BeforeFn,
+    type SimulationHooks,
+} from "./hooks";
 export {
     ConversationStatus,
     type ConversationResponse,

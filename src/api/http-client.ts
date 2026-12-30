@@ -3,7 +3,8 @@
  */
 
 import { Config } from "../config";
-import { Logger } from "../logger";
+import { NetraLogger } from "../netraLogger";
+import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
 
 export interface HttpClientConfig {
@@ -27,7 +28,9 @@ export class NetraHttpClient {
   constructor(config: Config, timeoutEnvVar: string, defaultTimeout: number) {
     const endpoint = config.otlpEndpoint?.trim() || "";
     if (!endpoint) {
-      Logger.error(
+      // Debug only: init already shows one MISSING_ENDPOINT_NOTICE covering API
+      // calls, instead of one line per API client.
+      NetraLogger.debug(
         "netra: NETRA_OTLP_ENDPOINT is required for API calls"
       );
       this.baseUrl = "";
@@ -66,7 +69,7 @@ export class NetraHttpClient {
     }
     const parsed = parseFloat(envValue);
     if (isNaN(parsed)) {
-      Logger.warn(
+      NetraLogger.notice("warn",
         `netra: Invalid ${envVar} value '${envValue}', using default ${defaultValue}`
       );
       return defaultValue;
@@ -78,12 +81,32 @@ export class NetraHttpClient {
     return this.initialized;
   }
 
+  /**
+   * Build an API path, percent-encoding every interpolated value.
+   * Returns null (and logs) if a value is not a valid path segment;
+   * `get`/`post` treat a null path as a failed request.
+   */
+  protected path(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): string | null {
+    try {
+      return apiPath(strings, ...values);
+    } catch (error) {
+      NetraLogger.notice("error", `netra: ${error instanceof Error ? error.message : error}`);
+      return null;
+    }
+  }
+
   async get<T = any>(
-    path: string,
+    path: string | null,
     params?: Record<string, string | number | undefined>
   ): Promise<HttpResponse<T>> {
     if (!this.initialized) {
-      Logger.error("netra: HTTP client is not initialized");
+      NetraLogger.notice("error", "netra: HTTP client is not initialized");
+      return { data: {} as T, status: 0, ok: false };
+    }
+    if (path === null) {
       return { data: {} as T, status: 0, ok: false };
     }
 
@@ -118,17 +141,20 @@ export class NetraHttpClient {
         ok: response.ok,
       };
     } catch (error) {
-      Logger.error(`netra: GET ${path} failed:`, error);
+      NetraLogger.notice("error", `netra: GET ${path} failed:`, error);
       return { data: {} as T, status: 0, ok: false };
     }
   }
 
   async post<T = any>(
-    path: string,
+    path: string | null,
     body?: Record<string, any>
   ): Promise<HttpResponse<T>> {
     if (!this.initialized) {
-      Logger.error("netra: HTTP client is not initialized");
+      NetraLogger.notice("error", "netra: HTTP client is not initialized");
+      return { data: {} as T, status: 0, ok: false };
+    }
+    if (path === null) {
       return { data: {} as T, status: 0, ok: false };
     }
 
@@ -157,7 +183,7 @@ export class NetraHttpClient {
         ok: response.ok,
       };
     } catch (error) {
-      Logger.error(`netra: POST ${path} failed:`, error);
+      NetraLogger.notice("error", `netra: POST ${path} failed:`, error);
       return { data: {} as T, status: 0, ok: false };
     }
   }

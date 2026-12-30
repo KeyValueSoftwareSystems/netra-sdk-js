@@ -8,6 +8,7 @@ import {
 } from "@opentelemetry/api";
 import { SpanType } from "../../types";
 import { SpanAttributes } from "../span-attributes";
+import { safeStringify } from "../../utils/serialization";
 import {
   DEFAULT_LLM_SYSTEM,
   NETRA_AGENTS_GROUP_ID,
@@ -17,9 +18,9 @@ import {
   NETRA_SPAN_TYPE_ATTR,
   NETRA_WORKFLOW_NAME,
 } from "./constants";
-import { getNetraSpanType, getSpanName, safeJsonStringify } from "./utils";
+import { getNetraSpanType, getSpanName } from "./utils";
 import { setSpanDataAttributes } from "./attributes";
-import { Logger } from "../../logger";
+import { NetraLogger } from "../../netraLogger";
 import type { AgentSpan, AgentTrace, TracingProcessor } from "./types";
 
 export class NetraAgentsTracingProcessor implements TracingProcessor {
@@ -55,7 +56,7 @@ export class NetraAgentsTracingProcessor implements TracingProcessor {
         stale?.end();
       } catch { /* already ended */ }
       this._otelSpans.delete(oldest);
-      Logger.debug("NetraAgentsTracingProcessor: evicted span due to MAX_TRACKED_SPANS limit");
+      NetraLogger.debug("NetraAgentsTracingProcessor: evicted span due to MAX_TRACKED_SPANS limit");
     }
   }
 
@@ -87,7 +88,7 @@ export class NetraAgentsTracingProcessor implements TracingProcessor {
         this._traceSpans.delete(oldest);
       }
 
-      Logger.debug("NetraAgentsTracingProcessor: evicted root trace due to MAX_TRACKED_TRACES limit");
+      NetraLogger.debug("NetraAgentsTracingProcessor: evicted root trace due to MAX_TRACKED_TRACES limit");
     }
   }
 
@@ -118,7 +119,7 @@ export class NetraAgentsTracingProcessor implements TracingProcessor {
       span.setAttribute(NETRA_AGENTS_GROUP_ID, agentTrace.groupId);
     }
     if (agentTrace.metadata) {
-      span.setAttribute(NETRA_AGENTS_METADATA, safeJsonStringify(agentTrace.metadata));
+      span.setAttribute(NETRA_AGENTS_METADATA, safeStringify(agentTrace.metadata));
     }
 
     this._rootSpans.set(agentTrace.traceId, span);
@@ -227,8 +228,9 @@ export class NetraAgentsTracingProcessor implements TracingProcessor {
     }
 
     if (agentSpan.error) {
+      const MAX_ERROR_DATA_LEN = 4096;
       const errorMsg = agentSpan.error.data
-        ? `${agentSpan.error.message}: ${safeJsonStringify(agentSpan.error.data)}`
+        ? `${agentSpan.error.message}: ${safeStringify(agentSpan.error.data, { maxLength: MAX_ERROR_DATA_LEN })}`
         : agentSpan.error.message;
       span.setStatus({ code: SpanStatusCode.ERROR, message: errorMsg });
       span.recordException(new Error(agentSpan.error.message));

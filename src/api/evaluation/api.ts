@@ -4,7 +4,7 @@
  */
 
 import { Config } from "../../config";
-import { Logger } from "../../logger";
+import { NetraLogger } from "../../netraLogger";
 import { SpanWrapper } from "../../span-wrapper";
 import { EvaluationHttpClient } from "./client";
 import {
@@ -12,6 +12,7 @@ import {
   CreateDatasetResponse,
   Dataset,
   DatasetEntry,
+  DatasetItem,
   DatasetRecord,
   EvaluatorConfig,
   GetDatasetItemsResponse,
@@ -28,6 +29,7 @@ import {
   getSessionIdFromBaggage,
   runSingleEvaluator,
   validateRunInputs,
+  withScenarioName,
 } from "./utils";
 
 /**
@@ -43,17 +45,17 @@ export class Evaluation {
   }
 
   /**
-   * Create an empty dataset and return its id on success, else null
+   * Create an empty dataset
    * @param name The name of the dataset
    * @param tags Optional list of tags to associate with the dataset
-   * @returns A backend JSON response containing dataset info (id, name, tags, etc.) on success
+   * @returns The created dataset (id, name, tags, etc.), or null on failure
    */
   async createDataset(
     name: string,
     tags?: string[],
   ): Promise<CreateDatasetResponse | null> {
     if (!name) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Failed to create dataset: dataset name is required",
       );
       return null;
@@ -83,20 +85,27 @@ export class Evaluation {
    * Add a single item to an existing dataset
    * @param datasetId The id of the dataset to which the item will be added
    * @param item The dataset item to add
-   * @returns A backend JSON response containing dataset item info (id, input, expectedOutput, etc.) on success
+   * @returns The created dataset item (id, input, expectedOutput, etc.), or null on failure
    */
   async addDatasetItem(
     datasetId: string,
-    item: DatasetEntry,
+    item: DatasetItem | DatasetEntry,
   ): Promise<AddDatasetItemResponse | null> {
     if (!item.input) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Skipping dataset item without required 'input'",
       );
       return null;
     }
 
-    const response = await this.client.addDatasetItem(datasetId, item);
+    const response = await this.client.addDatasetItem(
+      datasetId,
+      toDatasetItemPayload(item),
+    );
+
+    if (!response) {
+      return null;
+    }
 
     return {
       datasetId: response.datasetId ?? "",
@@ -125,7 +134,7 @@ export class Evaluation {
    */
   async getDataset(datasetId: string): Promise<GetDatasetItemsResponse | null> {
     if (!datasetId) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Failed to get dataset: dataset id is required",
       );
       return null;
@@ -141,11 +150,28 @@ export class Evaluation {
       const itemId = item?.id;
       const itemInput = item?.input;
       const itemDatasetId = item?.datasetId;
+      // Older backends omit name and tags; tolerate missing or malformed values.
+      const itemName = item?.name;
+      const rawTags = item?.tags;
+      const itemTags: string[] = Array.isArray(rawTags)
+        ? rawTags.filter((tag: unknown): tag is string => typeof tag === "string")
+        : [];
 
-      if (itemId == null || itemDatasetId == null || itemInput == null) {
-        Logger.warn(
-          "netra.evaluation: Skipping dataset item with missing required fields:",
-          item,
+      // Notices name the item, never its payload: input often holds prompts or user data.
+      const itemLabel = itemId ?? "(no id)";
+      const missingFields = (
+        [
+          ["id", itemId],
+          ["datasetId", itemDatasetId],
+          ["input", itemInput],
+        ] as const
+      )
+        .filter(([, value]) => value == null)
+        .map(([fieldName]) => fieldName);
+      if (missingFields.length > 0) {
+        NetraLogger.notice(
+          "warn",
+          `netra.evaluation: Skipping dataset item ${itemLabel}: missing required field(s): ${missingFields.join(", ")}`,
         );
         continue;
       }
@@ -156,9 +182,15 @@ export class Evaluation {
           input: itemInput,
           datasetId: itemDatasetId,
           expectedOutput: item?.expectedOutput ?? "",
+          ...(typeof itemName === "string" ? { name: itemName } : {}),
+          tags: itemTags,
         });
       } catch (exc) {
-        Logger.error("netra.evaluation: Failed to parse dataset item:", exc);
+        NetraLogger.notice(
+          "error",
+          `netra.evaluation: Skipping dataset item ${itemLabel}: failed to parse:`,
+          exc,
+        );
       }
     }
 
@@ -178,7 +210,7 @@ export class Evaluation {
     evaluatorsConfig?: EvaluatorConfig[],
   ): Promise<string | null> {
     if (!name) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Failed to create run: run name is required",
       );
       return null;
@@ -207,7 +239,7 @@ export class Evaluation {
    */
   async getRunResults(runId: string): Promise<any> {
     if (!runId) {
-      Logger.error(
+      NetraLogger.notice("error",
         "netra.evaluation: Failed to get run: run_id is required",
       );
       return null;
@@ -267,10 +299,10 @@ export class Evaluation {
       evaluatorsConfig,
     );
     if (!runId) {
-      Logger.error("netra.evaluation: Failed to create run");
+      NetraLogger.notice("error", "netra.evaluation: Failed to create run");
       return null;
     }
-    Logger.info("netra.evaluation: Initiated test run");
+    NetraLogger.info("netra.evaluation: Initiated test run");
 
     const semaphore = new Semaphore(Math.max(1, maxConcurrency));
     const results: Array<Record<string, any>> = [];
@@ -292,7 +324,7 @@ export class Evaluation {
         );
 
         completedItems += 1;
-        Logger.info(
+        NetraLogger.info(
           `netra.evaluation: ${completedItems}/${totalItems} items processed (status=${itemResult.status})`,
         );
       } finally {
@@ -331,7 +363,7 @@ export class Evaluation {
       index: idx,
       itemInput: item.input,
       expectedOutput: item.expectedOutput,
-      metadata: item.metadata,
+      metadata: withScenarioName(item.metadata, item.name),
     };
   }
 
@@ -368,7 +400,11 @@ export class Evaluation {
   ): Promise<{ status: string }> {
     const spanName = `TestRun.${runName}`;
 
-    const span = new SpanWrapper(spanName, {}, "netra.evaluation");
+    const span = new SpanWrapper(
+      spanName,
+      { [Config.TRACE_ORIGIN_KEY]: Config.TRACE_ORIGIN_EVALUATION },
+      "netra.evaluation",
+    );
     span.start();
 
     try {
@@ -526,4 +562,24 @@ class Semaphore {
       this.release();
     }
   }
+}
+
+// Only fields the backend accepts: it rejects unknown keys such as a DatasetEntry's id / datasetId.
+function toDatasetItemPayload(
+  item: DatasetItem | DatasetEntry,
+): Record<string, any> {
+  const metadata = withScenarioName(
+    "metadata" in item ? item.metadata : undefined,
+    "name" in item ? item.name : undefined,
+  );
+  const tags = "tags" in item ? item.tags : undefined;
+
+  return {
+    input: item.input,
+    ...(item.expectedOutput !== undefined
+      ? { expectedOutput: item.expectedOutput }
+      : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }

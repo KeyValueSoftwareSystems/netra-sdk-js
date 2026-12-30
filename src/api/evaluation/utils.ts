@@ -3,8 +3,20 @@
  */
 
 import { propagation, context as otelContext } from "@opentelemetry/api";
-import { Logger } from "../../logger";
+import { NetraLogger } from "../../netraLogger";
 import { DatasetRecord, EvaluatorConfig, ItemContext } from "./models";
+
+const SCENARIO_NAME_KEY = "scenarioName";
+
+export function withScenarioName(
+    metadata: Record<string, any> | undefined,
+    name: unknown,
+): Record<string, any> | undefined {
+    if (typeof name !== "string" || !name || metadata?.[SCENARIO_NAME_KEY]) {
+        return metadata;
+    }
+    return { ...(metadata ?? {}), [SCENARIO_NAME_KEY]: name };
+}
 
 /**
  * Get the session ID from the OpenTelemetry baggage
@@ -182,15 +194,15 @@ export function validateRunInputs(
     task: ((arg: any) => any) | null | undefined,
 ): boolean {
     if (!name) {
-        Logger.error("netra.evaluation: run name is required");
+        NetraLogger.notice("error", "netra.evaluation: run name is required");
         return false;
     }
     if (!data) {
-        Logger.error("netra.evaluation: data is required");
+        NetraLogger.notice("error", "netra.evaluation: data is required");
         return false;
     }
     if (task == null) {
-        Logger.error("netra.evaluation: task function is required");
+        NetraLogger.notice("error", "netra.evaluation: task function is required");
         return false;
     }
     return true;
