@@ -7,23 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Sharing a session across your services is now opt-in.** The user, session and tenant are no longer sent to other services, and values sent by a calling service are no longer used. If one request passes through several of your services and you want them all recorded under the same session, set `NETRA_PROPAGATE_BAGGAGE_HOSTS` on the calling service and `NETRA_TRUST_INBOUND_BAGGAGE=true` on the receiving service. See "Sharing sessions across your services" in the README.
+- **Call the identity setters after `Netra.init()`.** `setSessionId`, `setUserId` and `setTenantId` called before `Netra.init()` now apply only to the current span, and Netra prints a one-time warning.
+- **Set identity before entering traced functions.** `setSessionId`, `setUserId` and `setTenantId` apply to the rest of the current async scope. A value set inside a decorated method, a `Netra.startActiveSpan()` callback or a `Netra.withSession()` callback ends when that function returns, so spans started after it no longer carry it. Call the setters in middleware or before calling traced helpers, or wrap the work in `Netra.withSession()`.
+- **Use `Netra.withSession()` in background jobs.** In queue workers, cron jobs and scripts, wrap each job in `Netra.withSession()` so each job is recorded under its own user and session.
+- **`traceContent: false` now hides all content.** This includes values passed to `setInput`, `setOutput`, `setRootInput` and `setRootOutput`, attributes passed when a span is started, and the arguments and return values of decorated functions. If you rely on those with content tracing off, turn content tracing on.
+- **Baggage named `session_id`, `user_id`, `tenant_id`, `custom_keys` or `custom.*`** is now treated as Netra identity: it is sent only to hosts in `NETRA_PROPAGATE_BAGGAGE_HOSTS`, and the values sent by a calling service are used only with `NETRA_TRUST_INBOUND_BAGGAGE=true`. `custom.<key>` entries listed in `custom_keys` are still recorded as `netra.custom.<key>`. Other baggage is passed on unchanged.
+
 ### Added
 
-- **`Netra.withSession()` and `Netra.clearSession()`**: `Netra.withSession({ userId, sessionId, tenantId }, fn)` applies the identity to every span started inside `fn`. `Netra.clearSession()` clears the identity set for the current request or async flow.
+- **`Netra.withSession()`**: Runs a callback with the given user, session and tenant. Everything traced inside it is recorded under those values.
+- **`Netra.clearSession()`**: Clears the user, session and tenant for the current request.
+- **`NETRA_PROPAGATE_BAGGAGE_HOSTS`**: Comma-separated hosts, and their subdomains, that receive the user, session and tenant on calls made with `http`, `https` and `fetch`. Requires the HTTP instrument; Netra warns at startup if it is set while HTTP tracing is off.
+- **`NETRA_TRUST_INBOUND_BAGGAGE`**: Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly.
+
+### Removed
+
+- **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
 
 ### Changed
 
-- **Identity Stays in Your Process**: `setSessionId`, `setUserId` and `setTenantId` no longer write W3C baggage, so the values are no longer sent in the `baggage` header of every outgoing HTTP and `fetch` request, for example to AI providers (JS-SEC-002). The values apply to the current request or async flow only. A value set in one request no longer shows up on later requests that set none (JS-SEC-003). Calling a setter before `Netra.init()`, or with a context manager other than Netra's registered first, now prints a one-time warning, and the value applies only to the active span.
-- **Incoming Baggage Is No Longer Trusted**: `user_id`, `session_id`, `tenant_id` and `custom_keys` in an incoming `baggage` header no longer set the identity or custom attributes of the request's spans. `netra.*` baggage keys are dropped on incoming and outgoing requests, so a caller can no longer hide its requests by sending `netra.local_blocked_spans` (JS-SEC-001). `withBlockedSpansLocal` and `startSpan`'s `blockedSpans` still work, and their patterns are no longer sent to downstream services.
-- **`traceContent: false` Applies Everywhere**: Function arguments and return values from `@workflow`, `@agent`, `@task` and `@span`, LangGraph graph state, node and tool input and output, and OpenAI Agents prompts, instructions, completions, tool input and output, MCP data and custom span data are no longer recorded when content tracing is off. Explicit `setInput`, `setOutput`, `setRootInput`, `setRootOutput` and `addConversation` calls are also dropped. Content keys are filtered centrally, so no integration can record them. This includes the OpenTelemetry GenAI keys (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments`/`result`) that Traceloop's LangChain integration kept writing with content off (JS-SEC-004).
-- **Tool Definitions Are Redacted**: Credentials in tool definitions, such as remote MCP `headers`, connector `authorization` and `authorization_token`, are recorded as `[REDACTED]`. With content tracing off, only each tool's type and name are recorded (JS-SEC-005).
+- **Long Conversations Stay Valid JSON**: When `input`/`output` exceed `NETRA_SPAN_ATTRIBUTE_MAX_SIZE`, long contents are shortened and marked `__truncated__`, every message keeping its place, so a long system prompt no longer pushes the user message out of the list. When that isn't enough, the oldest messages are dropped.
+- **One Shape for Tool Calls**: A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: `@google/genai` requests record earlier function calls and responses in `contents` as JSON text inside the message, and `@google/generative-ai` requests record only the text parts of earlier turns. Before, tool calls in `output` were `tool` entries without the id, assistant tool-call messages in a Chat Completions request were dropped, and Anthropic tool results held `{tool_use_id, content, is_error}`. A Chat Completions choice's `finish_reason` is recorded on its last entry.
+- **Mistral Inline Images and Documents**: Base64 images and documents in Mistral message chunks are recorded as `[image]` / `[file]`, as on OpenAI decision spans.
+- **Requests From Other Services Are Their Own Root**: When a request arrives from another traced service, its first span here is now the root of that request. `setRootInput`, `setRootOutput` and the LLM-call marker now work for these requests, and two requests arriving on the same trace each keep their own root.
+- **Content Tracing Off Covers Every Integration**: With `traceContent: false`, prompts, completions, tool arguments and results, and function inputs and outputs are kept out of traces for every integration, including LangGraph, OpenAI Agents and Vercel AI SDK telemetry. Tool definitions are reduced to each tool's type and name.
+- **No Prompt Requests to Traceloop**: The SDK no longer fetches prompts from Traceloop's prompt registry. Use `Netra.prompts.getPrompt()` for prompts.
+- **Dependencies**: `p-limit` is no longer a dependency.
 - **Database Query Parameters Are Opt-In**: TypeORM spans no longer record query parameter values such as emails and reset tokens. They record `db.statement.parameters.count` instead. Set `NETRA_TRACE_DB_PARAMETERS=true` to record the values; it takes effect only while content capture is on (JS-SEC-016).
 - **The API Key Only Goes to Netra**: Whether an endpoint belongs to Netra is now decided by its host (`getnetra.ai` and its subdomains), not by `getnetra` appearing anywhere in the URL. When the endpoint comes only from `OTEL_EXPORTER_OTLP_ENDPOINT` and is not a Netra host, `NETRA_API_KEY` is no longer sent to it, by the span exporter or the API clients, and a warning says so. An explicit `NETRA_OTLP_ENDPOINT`, including a self-hosted Netra, still receives the key (JS-SEC-006).
 - **No Secrets or Shared Settings in `process.env`**: `Netra.init()` no longer copies the API key, the export headers or the endpoint into `TRACELOOP_API_KEY`, `TRACELOOP_HEADERS` and `TRACELOOP_BASE_URL`, which every child process inherited, and no longer overwrites `TRACELOOP_TRACE_CONTENT`. `OTEL_RESOURCE_ATTRIBUTES` is set only while the tracer starts and is then restored. The `headers` object passed to `Netra.init()` is no longer modified (JS-SEC-007, JS-SEC-022).
 - **Span Uploads Are Bounded and Retried**: Each batch has a time limit of 10 s, retries included, set with `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` or `OTEL_EXPORTER_OTLP_TIMEOUT`. Connection errors, timeouts, 408, 429 and 502/503/504 are retried up to 5 times with jittered backoff, honouring `Retry-After`. At most 16 uploads run at once; further batches wait in a queue of up to 1,024 and are dropped only when it is full. Only the first 64 KiB of an error response is read (JS-MEM-002, JS-PERF-006).
 - **Only `QUOTA_EXCEEDED` Pauses Uploads**: The 15-minute export pause now starts only when the backend reports exhausted quota (`errorCode: "QUOTA_EXCEEDED"`, or a "usage quota exceeded" message). An ordinary 429 rate limit is retried instead. Trace ids remembered during a pause now expire after 30 minutes, at most 10,000 are kept, and they are cleared on shutdown (JS-MEM-004).
 - **Faster Startup**: The Traceloop SDK and its dependency tree now load on the first `Netra.init()` instead of when `netra-sdk` is imported. Loading the package took about 610 ms and now takes about 140 ms (JS-PERF-007).
-- **Nothing Global Until `Netra.init()`**: Importing the SDK no longer registers a global propagator. Netra's propagator is registered when tracing starts. If the app registered its own `TracerProvider` first, Netra now prints a warning and leaves that provider alone, instead of adding its processors to it and rewriting the app's own spans (JS-SEC-011).
+- **Nothing Global Until `Netra.init()`**: Importing the SDK no longer registers a global propagator. Netra's propagator is registered when tracing starts. If the app registered its own `TracerProvider` first, Netra now prints a warning and leaves that provider alone, instead of adding its processors to it and rewriting the app's own spans. A propagator the app registered first keeps handling the headers, with Netra's identity rules applied around it (JS-SEC-011).
 - **Lazy Query Builders Are Not Run Early**: A traced function that returns a thenable that is not a real Promise, such as a Knex, Prisma or Mongoose query builder, gets it back untouched; the SDK no longer calls `then()`, which ran the query early and outside the caller's transaction. Such spans end without an output (JS-SEC-010).
 - **Scrubbing Covers More and Matches Keys Exactly**: With `enableScrubbing`, attributes passed when a span starts, span events (including recorded exceptions), status messages and span names are scrubbed too. Sensitive attribute names are matched by name parts, including camelCase parts, so `dbPassword`, `authToken`, `openaiApiKey` and `encryption_key` are scrubbed while `netra.span.type`, `gen_ai.request.max_tokens` and `cache.key` are kept. A `key` or `token` part counts as sensitive when a word such as `api`, `secret`, `private`, `access`, `auth`, `refresh` or `signing` comes before it. The email pattern no longer backtracks on crafted input or long base64 and hex values, which could block the app (JS-SEC-009, JS-SEC-021).
 - **Per-Chunk Stream Events Only in Debug Mode**: OpenAI, Groq and Mistral streams record an `llm.content.completion.chunk` event per chunk only in debug mode, as Anthropic and Google GenAI already did (JS-PERF-014).
@@ -33,9 +52,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Memory Leak Behind Gateways and Service Meshes**: Every request that arrived with a `traceparent` header and made an LLM call left a trace id in memory that was never freed. The first span of a trace in this process now counts as its root even when its parent is remote. As a result, `netra.trace.llm.call` and `setRootInput`/`setRootOutput` now also work for such requests (JS-MEM-001).
-- **No Crash or API Key Leak Without an Endpoint**: Without `NETRA_OTLP_ENDPOINT`, the underlying Traceloop SDK fetched prompts from `api.traceloop.com` in the background, sending the Netra API key there. If the host could not be reached, the app crashed with an unhandled rejection. This prompt sync is now off (JS-PERF-001).
-- **CommonJS on Node 18, 20 < 20.19 and 22 < 22.12**: `require("netra-sdk")` threw `ERR_REQUIRE_ESM` because of the ESM-only `p-limit` dependency. It is replaced by an internal concurrency limiter (JS-PERF-004).
+- **Scrubbing Fails Closed**: When scrubbing an attribute fails, the attribute is recorded as `[SCRUBBED]` instead of its unscrubbed value.
+- **Scrubbing Keeps JSON Valid**: An attribute holding a JSON object or array, such as `input` / `output`, is scrubbed value by value, so it stays valid JSON and a secret at the end of one message no longer swallows the next. Keys inside it are scrubbed too, and the value of a credential key (matched by whole word, such as `password`, `api_key` or `accessToken`) is replaced, including inside tool-call arguments (`"password": "hunter2"`). JSON that can't be parsed, or is nested too deep, is scrubbed as plain text.
+- **Content Tracing Off for OpenAI Agents and LangGraph**: With `traceContent: false`, OpenAI Agents and LangGraph spans no longer record prompts, replies, graph and node inputs/outputs, or tool arguments and results. Model, usage, names and errors are still recorded.
+- **OpenAI Agents Tool Call IDs**: Function calls and results in an Agents SDK span's input now keep their `tool_call_id`; the SDK names the field `callId`, which was not read before.
+- **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
+- **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
+- **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
+- **Identity Stays With Its Request**: A user, session or tenant set while handling one request no longer applies to later requests that set none.
+- **Credentials Hidden in Tool Definitions**: Recorded tool definitions hide credentials under keys such as `headers`, `authorization`, `*_token`, `*_secret`, `*_key` and `password`. URLs keep only their scheme and host, so tokens in a URL's path or query are not recorded.
+- **Test Runs Link to Their Session**: Test-run items are linked to the session set with `Netra.setSessionId()` or `Netra.withSession()`.
+- **Span Blocking Stays Local**: `withBlockedSpansLocal` blocks spans only in the service that calls it.
+- **CommonJS on Older Node Versions**: Loading the SDK with `require()` no longer fails on Node 18, Node 20 before 20.19 and Node 22 before 22.12.
 - **Concurrent Requests No Longer Share Workflow, Agent and Task Names**: Decorated functions pushed their names onto one process-wide stack, so under concurrency spans got another request's `netra.workflow.name`, `netra.agent.name` and `netra.task.name`. Each decorated call now runs in its own entity scope (JS-SEC-018).
 - **Unfinished Spans No Longer Stay in Memory**: The span-name registry is kept per entity scope instead of in a module global, and at most 10,000 root spans are tracked, so spans that never end are no longer held for the life of the process (JS-MEM-005).
 - **Scripts Exit When Netra Hangs**: When the flush in `Netra.shutdown()` does not finish within 5 s, uploads still in flight are aborted and batches still waiting are dropped without being sent, so an endpoint that accepts connections but never answers no longer keeps a finished script, job or serverless handler running (JS-PERF-003).
@@ -50,7 +78,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Prompt Cache**: Names and labels containing `:` no longer share a cache entry, and concurrent `getPrompt` calls for a missing entry share one request (JS-SEC-023, JS-PERF-015).
 - **Safe Export Error Logs**: Error text from the trace endpoint is capped at 200 characters and its control characters are escaped, so a collector cannot inject or flood log lines (JS-SEC-024).
 - **Fewer Side Effects in Other Libraries**: The filter that removes Traceloop's LangChain callback is installed only when Traceloop patched LangChain, and the Mistral instrumentation no longer passes the app's `MISTRAL_API_KEY` to the throwaway client it builds to find constructors (JS-SEC-025).
-- **Evaluation Session ID**: `Evaluation.runTestSuite` reads the session id from the value set with `Netra.setSessionId()`/`Netra.withSession()`, now that session values are no longer kept in baggage.
+
+## [1.14.0] - 2026-12-02
+
+### Added
+
+- **Dataset Item Names and Tags**: `DatasetItem` has a new optional `name`, which Netra shows as the test case name. `evaluation.addDatasetItem` sends it in the item's metadata as `scenarioName`, and `runTestSuite` does the same for local items (items without a dataset item ID). Items fetched from a dataset are sent by ID, so their name comes from the dataset itself. A `scenarioName` already set in `metadata` wins over `name`, and the caller's `metadata` object is never changed. Items without a name are sent exactly as before. `evaluation.getDataset` now also reads each item's `name` and `tags`, so `DatasetRecord` has a `name` (`undefined` when missing) and `tags` (an empty array when missing). Backends that do not return these fields are still supported, and a name or tag that is not a string is ignored.
+
+### Changed
+
+- **`addDatasetItem` Sends Only Accepted Fields**: `evaluation.addDatasetItem` now accepts a `DatasetItem` as well as a `DatasetEntry`, so `metadata`, `tags` and `name` can be passed. It sends only `input`, `expectedOutput`, `metadata` and `tags`. Other keys, such as a `DatasetEntry`'s or fetched record's `id` and `datasetId`, are no longer sent, because the backend rejects them. A record fetched with `getDataset` can be added to another dataset as it is, keeping its name and tags.
+
+## [1.13.0] - 2026-11-24
+
+### Added
+
+- **OpenAI Decisions API**: Calls to `client.decisions.create` (openai `>=7.30.0`) are traced as one `openai.decision` span with `llm.request.type` set to `decision`. The `input` attribute is a JSON array of the input items followed by the questions as the last entry. A string input becomes one user message, function and custom tool calls become `assistant` entries holding `{name, arguments}`, and their outputs become `tool` entries; both carry the call's `tool_call_id`. The answers are recorded as the `output` attribute. Model, token usage and duration are recorded as on other OpenAI spans. On older openai versions the patch is skipped without a warning.
+- **Gemini Decisions API**: Calls to `client.decisions.create` in `@google/genai` (`>=3.6`) are traced as one `google_genai.decision` span, with the same `input` / `output` shape as OpenAI decision spans. The `models/` prefix is removed from the model name, which is recorded as both the request and response model. Token usage is recorded from the `total_input_tokens`, `total_output_tokens` (plus `total_thought_tokens`), `total_tokens` and `total_cached_tokens` fields. When Gemini blocks the input, `prompt_feedback.block_reason` is recorded as `llm.response.finish_reason`. Older `@google/genai` versions without the Decisions API keep working and are not patched.
+- **TypeSafe (Jev) Instrumentation**: `TypeSafeClient.systemOne` calls from `@typesafe-ai/sdk` (`>=0.7.0`, an optional peer dependency) are traced as one `typesafe.system_one` span with `gen_ai.system` set to `TypeSafe` and `llm.request.type` set to `decision`. The span records the request and response model, token usage, duration, the state and questions as `input`, and the answers as `output`. On failure it records `error.type`, the exception and an `ERROR` status. It is enabled by default as `NetraInstruments.TYPESAFE` and can be turned off with `blockInstruments`. The SDK's own `APIPromise` is returned unchanged, so `.withResponse()`, `.asResponse()` and `.map()` keep working.
+- **Decision Content Limits**: For all three decision spans, content attributes are recorded only when content tracing is on. They stay within `NETRA_SPAN_ATTRIBUTE_MAX_SIZE` and are always valid JSON: the questions take at most half of `input`, the rest of the input is cut to the room left, and answers that do not fit are dropped whole. Inline base64 images and files are replaced with placeholders such as `[image]` and `[file]`. A failure while recording an attribute is logged and never fails the call.
+
+### Changed
+
+- **openai 7 Supported**: The `openai` peer dependency range now includes `^7.0.0`.
+- **Un-Awaited Failing Calls**: An OpenAI, Groq or Anthropic call that is never awaited and fails no longer raises `unhandledRejection` while Netra is installed; the error is recorded on the span instead. Do not rely on `unhandledRejection` alerts for these calls.
+
+### Fixed
+
+- **SDK Return Objects Kept Intact**: The OpenAI and Groq instrumentations now return the SDK's own `APIPromise`, so `.withResponse()`, `.asResponse()`, `.parse()` and the stream helpers no longer throw. OpenAI, Groq and Mistral streams are the SDK's own stream objects again, keeping `controller`, `tee()` and `toReadableStream()`. Breaking out of a stream now closes the connection and exports the span. A stream read only through `tee()`, `toReadableStream()` or `getReader()` works, but its span is not ended.
+- **LangGraph Streams**: `graph.stream()` yields the graph's chunks again instead of `{done, value}` objects. The workflow context no longer leaks into the caller, so later graph calls in the same request are traced.
+- **Anthropic Crash on Caught Errors**: An API error that the app caught through `.withResponse()` no longer becomes an unhandled rejection that crashes the process.
+- **Base64 Embedding Dimensions**: `llm.response.embedding_dimensions` is now also recorded for base64-encoded embeddings, the OpenAI SDK default.
 
 ## [1.12.2] - 2026-11-04
 
@@ -140,7 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **`enableRootSpan` Configuration** (**breaking**): Removed the `enableRootSpan` init option, the `NETRA_ENABLE_ROOT_SPAN` environment variable, and the `Netra.runWithRootSpan()` helper. OpenTelemetry for JavaScript has no equivalent of Python's persistent `context.attach()` — `context.with()` is callback-scoped — so the Netra root span could never parent the inbound HTTP span, which is created before any handler callback runs. With Express instrumentation this produced split traces (the handler subtree and the Express span exported as separate traces). Use `rootInstruments` to control which instrumentations are allowed to produce root spans.
+- **`enableRootSpan` Configuration** (**breaking**): Removed the `enableRootSpan` init option, the `NETRA_ENABLE_ROOT_SPAN` environment variable, and the `Netra.runWithRootSpan()` helper. OpenTelemetry for JavaScript has no persistent `context.attach()` (`context.with()` is callback-scoped), so the Netra root span could never parent the inbound HTTP span, which is created before any handler callback runs. With Express instrumentation this produced split traces (the handler subtree and the Express span exported as separate traces). Use `rootInstruments` to control which instrumentations are allowed to produce root spans.
 
 ## [1.8.0] - 2026-08-03
 
@@ -286,8 +344,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Label Made Optional**: The `label` parameter is now optional when fetching prompts, aligning with Python SDK behavior.
-- **SDK Parity with Python SDK**: Refactored core modules (decorators, session manager, instrumentation utilities) to reduce disparity with the Python SDK implementation.
+- **Label Made Optional**: The `label` parameter is now optional when fetching prompts.
+- **Core Module Refactor**: Refactored the decorators, session manager and instrumentation utilities.
 
 ### Fixed
 

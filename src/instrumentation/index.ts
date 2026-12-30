@@ -2,7 +2,7 @@
  * Instrumentation setup for Netra SDK
  */
 
-import { context, trace } from "@opentelemetry/api";
+import { context, propagation, TextMapPropagator, trace } from "@opentelemetry/api";
 import {
   ConsoleSpanExporter,
   SpanExporter,
@@ -38,6 +38,7 @@ import { mistralAIInstrumentor } from "./mistralai";
 import { openAIInstrumentor } from "./openai";
 import { openaiAgentsInstrumentor } from "./openai-agents";
 import { typeORMInstrumentor } from "./typeorm";
+import { typeSafeInstrumentor } from "./typesafe";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
 import {
@@ -66,7 +67,6 @@ let _undiciInstrumentation: any = null;
 
 /**
  * Check if a package is installed and resolvable.
- * Equivalent to Python SDK's `is_package_installed()`.
  */
 function isPackageInstalled(packageName: string): boolean {
   try {
@@ -105,6 +105,12 @@ export function createNetraPropagator(): CompositePropagator {
   return new CompositePropagator({
     propagators: [new W3CTraceContextPropagator(), new NetraBaggagePropagator()],
   });
+}
+
+/** The propagator the app registered itself, if any. */
+function appPropagator(): TextMapPropagator | undefined {
+  if (propagation.fields().length === 0) return undefined;
+  return (propagation as any)._getGlobalPropagator?.();
 }
 
 /** True once Traceloop's one-shot initialize() has run in this process. */
@@ -366,9 +372,10 @@ export function initInstrumentations(
     googleGenerativeAI: false,
     anthropic: false,
     openAiAgents: false,
+    typesafe: false,
   };
 
-  // Resolve effective instrument set (Python parity):
+  // Resolve effective instrument set:
   // ALL → enable everything; otherwise fall back to DEFAULT_INSTRUMENTS
   const resolved: Set<NetraInstruments> = enableAll
     ? new Set(Object.values(NetraInstruments).filter((v) => v !== NetraInstruments.ALL) as NetraInstruments[])
@@ -428,6 +435,9 @@ export function initInstrumentations(
   if (resolved.has(NetraInstruments.OPENAI_AGENTS)) {
     customInstrumentModules.openAiAgents = true;
   }
+  if (resolved.has(NetraInstruments.TYPESAFE)) {
+    customInstrumentModules.typesafe = true;
+  }
 
   // Apply blockInstruments to Traceloop and Netra custom modules
   if (blockInstruments && blockInstruments.size > 0) {
@@ -440,6 +450,7 @@ export function initInstrumentations(
     if (blockAll || blockInstruments.has(NetraInstruments.GOOGLE_GENERATIVE_AI)) customInstrumentModules.googleGenerativeAI = false;
     if (blockAll || blockInstruments.has(NetraInstruments.ANTHROPIC)) customInstrumentModules.anthropic = false;
     if (blockAll || blockInstruments.has(NetraInstruments.OPENAI_AGENTS)) customInstrumentModules.openAiAgents = false;
+    if (blockAll || blockInstruments.has(NetraInstruments.TYPESAFE)) customInstrumentModules.typesafe = false;
     if (blockAll || blockInstruments.has(NetraInstruments.VERTEX_AI)) instrumentModules.google_vertexai = false;
     if (blockAll || blockInstruments.has(NetraInstruments.LANGCHAIN)) instrumentModules.langchain = false;
     if (blockAll || blockInstruments.has(NetraInstruments.LLAMA_INDEX)) instrumentModules.llamaIndex = false;
@@ -479,10 +490,9 @@ export function initInstrumentations(
     propagator: createNetraPropagator(),
   };
   const providerBefore = currentTracerDelegate();
+  const propagatorBefore = appPropagator();
 
   if (!traceloopStarted) {
-    // ---- exporter setup (Python-equivalent) ----
-
     // 1) Pick base exporter (Console fallback OR TrialAware(OTLP))
     let exporter: SpanExporter;
 
@@ -532,6 +542,13 @@ export function initInstrumentations(
       traceloopStarted = true;
       const providerAfter = currentTracerDelegate();
       netraTracerProvider = providerAfter !== providerBefore ? providerAfter : undefined;
+      if (netraTracerProvider && propagatorBefore) {
+        // The app's propagator stays in charge of the headers, but identity still
+        // goes only to NETRA_PROPAGATE_BAGGAGE_HOSTS and inbound identity is used
+        // only with NETRA_TRUST_INBOUND_BAGGAGE.
+        propagation.disable();
+        propagation.setGlobalPropagator(new NetraBaggagePropagator(propagatorBefore));
+      }
     }
   } finally {
     restoreTraceloopEnv();
@@ -678,6 +695,15 @@ async function initCustomInstrumentationsAsync(
     }
   }
 
+  if (customInstrumentModules.typesafe) {
+    try {
+      await typeSafeInstrumentor.instrument({ tracerProvider });
+      NetraLogger.debug("Custom TypeSafe instrumentation enabled");
+    } catch (e) {
+      NetraLogger.debug("Failed to initialize custom TypeSafe instrumentation:", e);
+    }
+  }
+
   // Initialize OpenAI Agents SDK instrumentation
   if (
     customInstrumentModules.openAiAgents &&
@@ -692,6 +718,10 @@ async function initCustomInstrumentationsAsync(
   }
 }
 
+export function isOutboundHttpInstrumented(): boolean {
+  return _httpInstrumentation !== null || _undiciInstrumentation !== null;
+}
+
 function initOpenTelemetryInstrumentations(
   config: Config,
   resolved: Set<NetraInstruments>,
@@ -699,7 +729,6 @@ function initOpenTelemetryInstrumentations(
 ): void {
   // HTTP/HTTPS instrumentation
   // Also auto-enabled when Express is requested (Express needs HTTP for traceparent propagation)
-  // Shared URL exclusion — mirrors Python's OTEL_PYTHON_EXCLUDED_URLS global.
   // Always skips internal Netra egress; OTEL_NODE_EXCLUDED_URLS adds user patterns.
   let netraHost = "";
   try {
@@ -1034,6 +1063,16 @@ export async function uninstrumentAll(): Promise<void> {
     }
   } catch (e) {
     NetraLogger.debug("Failed to uninstrument Groq:", e);
+  }
+
+  // Uninstrument custom TypeSafe instrumentation
+  try {
+    if (typeSafeInstrumentor.isInstrumented()) {
+      await typeSafeInstrumentor.uninstrument();
+      NetraLogger.debug("Custom TypeSafe instrumentation disabled");
+    }
+  } catch (e) {
+    NetraLogger.debug("Failed to uninstrument TypeSafe:", e);
   }
 
   // Uninstrument custom Anthropic instrumentation

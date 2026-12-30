@@ -6,7 +6,7 @@
  * - MEM-005: spans that never end must not stay reachable from module-level
  *   state (span registry, root-span map).
  */
-import { context, trace } from "@opentelemetry/api";
+import { context, ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
   BasicTracerProvider,
@@ -111,6 +111,18 @@ describe("entity scopes", () => {
     const tracer = provider.getTracer("t");
     for (let i = 0; i < RootSpanProcessor.MAX_TRACKED_ROOTS + 50; i++) tracer.startSpan(`never-ended-${i}`);
     expect(rootSpans.size).toBeLessThanOrEqual(RootSpanProcessor.MAX_TRACKED_ROOTS);
-    rootSpans.clear();
+    new RootSpanProcessor().shutdown();
+  });
+
+  it("MEM-005: never-ended roots that share one trace are capped too", () => {
+    const rootSpans = (RootSpanProcessor as any)._rootSpans as Map<string, Set<unknown>>;
+    const tracer = provider.getTracer("t");
+    const traceId = "0af7651916cd43dd8448eb211c80319c";
+    const remoteParent = trace.setSpanContext(ROOT_CONTEXT, {
+      traceId, spanId: "b7ad6b7169203331", traceFlags: 1, isRemote: true,
+    });
+    for (let i = 0; i < RootSpanProcessor.MAX_TRACKED_ROOTS + 50; i++) tracer.startSpan("never-ended", {}, remoteParent);
+    expect(rootSpans.get(traceId)?.size).toBe(RootSpanProcessor.MAX_TRACKED_ROOTS);
+    new RootSpanProcessor().shutdown();
   });
 });

@@ -97,6 +97,7 @@ export enum NetraInstruments {
   VERTEX_AI = "vertexai",
   TOGETHER = "together",
   ANTHROPIC = "anthropic",
+  TYPESAFE = "typesafe",
 
   // AI Frameworks
   LANGCHAIN = "langchain",
@@ -134,6 +135,7 @@ export const DEFAULT_INSTRUMENTS_FOR_ROOT: Set<NetraInstruments> = new Set([
   NetraInstruments.GOOGLE_GENERATIVE_AI,
   NetraInstruments.VERTEX_AI,
   NetraInstruments.TOGETHER,
+  NetraInstruments.TYPESAFE,
   // AI frameworks
   NetraInstruments.LANGCHAIN,
   NetraInstruments.LANGGRAPH,
@@ -200,6 +202,8 @@ export class Config {
   environment: string;
   resourceAttributes: Record<string, any>;
   blockedSpans?: string[];
+  propagateBaggageHosts: string[];
+  trustInboundBaggage: boolean;
 
   constructor(config: NetraConfig = {}) {
     this.appName = this._getAppName(config.appName);
@@ -231,6 +235,12 @@ export class Config {
       config.resourceAttributes,
     );
     this.blockedSpans = config.blockedSpans;
+    this.propagateBaggageHosts = this._getPropagateBaggageHosts();
+    this.trustInboundBaggage = this._getBoolConfig(
+      undefined,
+      "NETRA_TRUST_INBOUND_BAGGAGE",
+      false,
+    );
 
     this._validateApiKey();
     this._setupAuthentication();
@@ -353,6 +363,13 @@ export class Config {
     if (!this.headers[authKey]) {
       this.headers[authKey] = authValue;
     }
+  }
+
+  private _getPropagateBaggageHosts(): string[] {
+    return (process.env.NETRA_PROPAGATE_BAGGAGE_HOSTS ?? "")
+      .split(",")
+      .map((host) => host.trim().toLowerCase().replace(/^\.+|\.+$/g, ""))
+      .filter(Boolean);
   }
 
   private _getBoolConfig(

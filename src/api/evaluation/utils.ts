@@ -6,15 +6,20 @@ import { NetraLogger } from "../../netraLogger";
 import { getSessionValue } from "../../processors/session-span-processor";
 import { DatasetRecord, EvaluatorConfig, ItemContext } from "./models";
 
-/**
- * The session id the app set with `Netra.setSessionId()` or
- * `Netra.withSession()` for the current async context. Session values are no
- * longer kept in W3C baggage, where a caller could forge them (JS-SEC-001),
- * so they are read from the SDK's private context value.
- */
-export function getSessionIdFromBaggage(): string | undefined {
-    const sessionId = getSessionValue("session_id");
-    return typeof sessionId === "string" && sessionId ? sessionId : undefined;
+export function getCurrentSessionId(): string | undefined {
+    return getSessionValue("session_id") || undefined;
+}
+
+const SCENARIO_NAME_KEY = "scenarioName";
+
+export function withScenarioName(
+    metadata: Record<string, any> | undefined,
+    name: unknown,
+): Record<string, any> | undefined {
+    if (typeof name !== "string" || !name || metadata?.[SCENARIO_NAME_KEY]) {
+        return metadata;
+    }
+    return { ...(metadata ?? {}), [SCENARIO_NAME_KEY]: name };
 }
 
 /**

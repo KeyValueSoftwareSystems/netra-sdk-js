@@ -13,6 +13,7 @@ import {
   CreateDatasetResponse,
   Dataset,
   DatasetEntry,
+  DatasetItem,
   DatasetRecord,
   EvaluatorConfig,
   GetDatasetItemsResponse,
@@ -26,9 +27,10 @@ import {
   extractDatasetId,
   formatSpanId,
   formatTraceId,
-  getSessionIdFromBaggage,
+  getCurrentSessionId,
   runSingleEvaluator,
   validateRunInputs,
+  withScenarioName,
 } from "./utils";
 
 /**
@@ -44,10 +46,10 @@ export class Evaluation {
   }
 
   /**
-   * Create an empty dataset and return its id on success, else null
+   * Create an empty dataset
    * @param name The name of the dataset
    * @param tags Optional list of tags to associate with the dataset
-   * @returns A backend JSON response containing dataset info (id, name, tags, etc.) on success
+   * @returns The created dataset (id, name, tags, etc.), or null on failure
    */
   async createDataset(
     name: string,
@@ -84,11 +86,11 @@ export class Evaluation {
    * Add a single item to an existing dataset
    * @param datasetId The id of the dataset to which the item will be added
    * @param item The dataset item to add
-   * @returns A backend JSON response containing dataset item info (id, input, expectedOutput, etc.) on success
+   * @returns The created dataset item (id, input, expectedOutput, etc.), or null on failure
    */
   async addDatasetItem(
     datasetId: string,
-    item: DatasetEntry,
+    item: DatasetItem | DatasetEntry,
   ): Promise<AddDatasetItemResponse | null> {
     if (!item.input) {
       NetraLogger.notice("error",
@@ -97,7 +99,14 @@ export class Evaluation {
       return null;
     }
 
-    const response = await this.client.addDatasetItem(datasetId, item);
+    const response = await this.client.addDatasetItem(
+      datasetId,
+      toDatasetItemPayload(item),
+    );
+
+    if (!response) {
+      return null;
+    }
 
     return {
       datasetId: response.datasetId ?? "",
@@ -142,6 +151,12 @@ export class Evaluation {
       const itemId = item?.id;
       const itemInput = item?.input;
       const itemDatasetId = item?.datasetId;
+      // Older backends omit name and tags; tolerate missing or malformed values.
+      const itemName = item?.name;
+      const rawTags = item?.tags;
+      const itemTags: string[] = Array.isArray(rawTags)
+        ? rawTags.filter((tag: unknown): tag is string => typeof tag === "string")
+        : [];
 
       // Notices name the item, never its payload: input often holds prompts or user data.
       const itemLabel = itemId ?? "(no id)";
@@ -168,6 +183,8 @@ export class Evaluation {
           input: itemInput,
           datasetId: itemDatasetId,
           expectedOutput: item?.expectedOutput ?? "",
+          ...(typeof itemName === "string" ? { name: itemName } : {}),
+          tags: itemTags,
         });
       } catch (exc) {
         NetraLogger.notice(
@@ -351,7 +368,7 @@ export class Evaluation {
       index: idx,
       itemInput: item.input,
       expectedOutput: item.expectedOutput,
-      metadata: item.metadata,
+      metadata: withScenarioName(item.metadata, item.name),
     };
   }
 
@@ -403,7 +420,7 @@ export class Evaluation {
         ctx.traceId = formatTraceId(spanContext.traceId);
         ctx.spanId = formatSpanId(spanContext.spanId);
       }
-      ctx.sessionId = getSessionIdFromBaggage();
+      ctx.sessionId = getCurrentSessionId();
 
       const { output, status } = await span.withActive(() =>
         executeTask(task, ctx.itemInput),
@@ -551,4 +568,24 @@ class Semaphore {
       this.release();
     }
   }
+}
+
+// Only fields the backend accepts: it rejects unknown keys such as a DatasetEntry's id / datasetId.
+function toDatasetItemPayload(
+  item: DatasetItem | DatasetEntry,
+): Record<string, any> {
+  const metadata = withScenarioName(
+    "metadata" in item ? item.metadata : undefined,
+    "name" in item ? item.name : undefined,
+  );
+  const tags = "tags" in item ? item.tags : undefined;
+
+  return {
+    input: item.input,
+    ...(item.expectedOutput !== undefined
+      ? { expectedOutput: item.expectedOutput }
+      : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  };
 }

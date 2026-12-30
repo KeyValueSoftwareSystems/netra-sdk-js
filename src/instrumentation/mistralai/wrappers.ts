@@ -10,9 +10,8 @@ import {
   context,
 } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
-import { defineHidden, isPromise,
-  isValidChoiceIndex,
-} from "../utils";
+import { defineHidden, isDict, isPromise, isValidChoiceIndex } from "../utils";
+import { mergeToolCallDeltas } from "../message-builder";
 import {
   isAsyncIterable,
   wrapResponse,
@@ -35,6 +34,15 @@ const FIM_STREAM_SPAN_NAME = FIM_SPAN_NAME;
 const AGENTS_STREAM_SPAN_NAME = AGENTS_SPAN_NAME;
 
 type MistralRequestType = "chat" | "embedding" | "fim" | "agent";
+
+/** A streamed delta's text; content chunks (Magistral) add only the text of their text chunks. */
+function deltaText(content: unknown): string {
+  if (!Array.isArray(content)) return String(content || "");
+  return content
+    .filter((chunk) => isDict(chunk) && chunk.type === "text" && typeof chunk.text === "string")
+    .map((chunk) => chunk.text as string)
+    .join("");
+}
 
 function recordSpanError(span: Span, error: unknown): void {
   NetraLogger.error("netra.instrumentation.mistralai:", error);
@@ -337,8 +345,9 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
           this.ensureChoice(index);
 
           const delta = (choice.delta || {}) as Record<string, unknown>;
-          if (typeof delta === "object" && delta.content) {
-            const contentPiece = String(delta.content || "");
+          const toolCalls = delta.toolCalls ?? delta.tool_calls;
+          if (typeof delta === "object" && (delta.content || toolCalls)) {
+            const contentPiece = deltaText(delta.content);
             const choiceEntry = choices[index];
             if (this.isChat()) {
               if (!choiceEntry.message) {
@@ -346,6 +355,7 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
               }
               const message = choiceEntry.message as Record<string, unknown>;
               message.content = String(message.content || "") + contentPiece;
+              mergeToolCallDeltas(message, toolCalls);
             } else {
               choiceEntry.text = String(choiceEntry.text || "") + contentPiece;
             }
@@ -373,8 +383,9 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
         this.ensureChoice(index);
 
         const delta = (choice.delta || {}) as Record<string, unknown>;
-        if (typeof delta === "object" && delta.content) {
-          const contentPiece = String(delta.content || "");
+        const toolCalls = delta.toolCalls ?? delta.tool_calls;
+        if (typeof delta === "object" && (delta.content || toolCalls)) {
+          const contentPiece = deltaText(delta.content);
           const choiceEntry = choices[index];
           if (this.isChat()) {
             if (!choiceEntry.message) {
@@ -382,6 +393,7 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
             }
             const message = choiceEntry.message as Record<string, unknown>;
             message.content = String(message.content || "") + contentPiece;
+            mergeToolCallDeltas(message, toolCalls);
           } else {
             choiceEntry.text = String(choiceEntry.text || "") + contentPiece;
           }
@@ -491,8 +503,9 @@ class AsyncStreamCollector {
           this.ensureChoice(index);
 
           const delta = (choice.delta || {}) as Record<string, unknown>;
-          if (typeof delta === "object" && delta.content) {
-            const contentPiece = String(delta.content || "");
+          const toolCalls = delta.toolCalls ?? delta.tool_calls;
+          if (typeof delta === "object" && (delta.content || toolCalls)) {
+            const contentPiece = deltaText(delta.content);
             const choiceEntry = choices[index];
             if (this.isChat()) {
               if (!choiceEntry.message) {
@@ -500,6 +513,7 @@ class AsyncStreamCollector {
               }
               const message = choiceEntry.message as Record<string, unknown>;
               message.content = String(message.content || "") + contentPiece;
+              mergeToolCallDeltas(message, toolCalls);
             } else {
               choiceEntry.text = String(choiceEntry.text || "") + contentPiece;
             }
@@ -527,8 +541,9 @@ class AsyncStreamCollector {
         this.ensureChoice(index);
 
         const delta = (choice.delta || {}) as Record<string, unknown>;
-        if (typeof delta === "object" && delta.content) {
-          const contentPiece = String(delta.content || "");
+        const toolCalls = delta.toolCalls ?? delta.tool_calls;
+        if (typeof delta === "object" && (delta.content || toolCalls)) {
+          const contentPiece = deltaText(delta.content);
           const choiceEntry = choices[index];
           if (this.isChat()) {
             if (!choiceEntry.message) {
@@ -536,6 +551,7 @@ class AsyncStreamCollector {
             }
             const message = choiceEntry.message as Record<string, unknown>;
             message.content = String(message.content || "") + contentPiece;
+            mergeToolCallDeltas(message, toolCalls);
           } else {
             choiceEntry.text = String(choiceEntry.text || "") + contentPiece;
           }

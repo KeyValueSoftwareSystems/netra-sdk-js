@@ -7,7 +7,7 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { writePromptAttributes } from "../instrumentation/utils";
 import { SerializationSpanProcessor } from "./serialization-span-processor";
@@ -20,26 +20,51 @@ describe("SpanIOProcessor with long histories", () => {
   });
   const tracer = provider.getTracer("t");
   afterAll(() => provider.shutdown());
-  beforeEach(() => exporter.reset());
+  beforeEach(() => {
+    exporter.reset();
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", "true");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   const history = (n: number) =>
     Array.from({ length: n }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `message ${i} `.repeat(20) }));
 
   it("PERF-002: records a 1,000-message prompt without rebuilding it per message", () => {
+    const messages = history(1000);
+    const historySize = JSON.stringify(messages).length;
     const stringify = vi.spyOn(JSON, "stringify");
     const span = tracer.startSpan("llm");
     const t0 = performance.now();
-    writePromptAttributes(span, history(1000));
+    writePromptAttributes(span, messages);
     span.end();
     const elapsed = performance.now() - t0;
-    const calls = stringify.mock.calls.length;
+    const charsWritten = stringify.mock.results.reduce((sum, r) => sum + String(r.value ?? "").length, 0);
     stringify.mockRestore();
 
-    // One stringify by writePromptAttributes plus a handful in serialization,
-    // not one rebuild of the whole history per message.
-    expect(calls).toBeLessThan(50);
+    // A few passes over the history (measuring and shortening it to fit the
+    // attribute limit), not one rebuild of the whole history per message.
+    expect(charsWritten).toBeLessThan(historySize * 10);
     expect(elapsed).toBeLessThan(1500);
-    expect(String(exporter.getFinishedSpans()[0].attributes.input)).toContain("message 0");
+    // Over the attribute limit the oldest messages are dropped and the JSON stays valid.
+    const recorded = JSON.parse(String(exporter.getFinishedSpans()[0].attributes.input));
+    expect(recorded.at(-1).content).toContain("message 999");
+  });
+
+  it("PERF-002: folds 1,000 indexed prompt messages without rebuilding the list per message", () => {
+    const stringify = vi.spyOn(JSON, "stringify");
+    const span = tracer.startSpan("traceloop-history");
+    history(1000).forEach((message, i) => {
+      span.setAttribute(`gen_ai.prompt.${i}.role`, message.role);
+      span.setAttribute(`gen_ai.prompt.${i}.content`, message.content);
+    });
+    const callsBeforeEnd = stringify.mock.calls.length;
+    span.end();
+    stringify.mockRestore();
+
+    expect(callsBeforeEnd).toBeLessThan(50);
+    expect(JSON.parse(String(exporter.getFinishedSpans()[0].attributes.input)).at(-1).content).toContain("message 999");
   });
 
   it("builds input from prompt keys alone, even when the span ends synchronously", () => {
@@ -54,13 +79,15 @@ describe("SpanIOProcessor with long histories", () => {
     expect(JSON.parse(String(attrs.output))).toEqual([{ role: "assistant", content: "hi" }]);
   });
 
-  it("builds input from prompt keys on the next microtask for long-lived spans", async () => {
+  it("builds input from prompt keys when a long-lived span ends", async () => {
     const span = tracer.startSpan("async");
     span.setAttribute("gen_ai.prompt.0.role", "user");
     span.setAttribute("gen_ai.prompt.0.content", "later");
     await Promise.resolve();
-    expect(String((span as any).attributes.input)).toContain("later");
     span.end();
+    expect(JSON.parse(String(exporter.getFinishedSpans()[0].attributes.input))).toEqual([
+      { role: "user", content: "later" },
+    ]);
   });
 
   it("MEM-006: an oversized message is cut to the attribute limit", () => {

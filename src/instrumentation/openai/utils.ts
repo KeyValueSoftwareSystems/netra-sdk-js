@@ -2,7 +2,6 @@ import { Span } from "@opentelemetry/api";
 import { Config } from "../../config";
 import { NetraLogger } from "../../netraLogger";
 import { UsageModel } from "../../types";
-import { safeStringify } from "../../utils/serialization";
 import {
   isDict,
   isTraceContentEnabled,
@@ -10,38 +9,41 @@ import {
   setResponseAttributes as setBaseResponseAttributes,
   TracedMessage,
 } from "../utils";
-
-/** A provider-reported cost covers the whole call (prompt, completion, cache read and write). */
-const PROVIDER_REPORTED_USAGE_TYPE = "total";
-const CUSTOM_USAGE_ATTRIBUTE = `${Config.LIBRARY_NAME}.usage`;
+import {
+  attributeMaxSize,
+  CharBudget,
+  encodeEntryWithin,
+  joinJsonArray,
+  JSON_ITEM_SEPARATOR,
+  sliceText,
+  toJson,
+  withoutInlineData,
+} from "../json-budget";
 
 const DECISION_REQUEST_TYPE = "decision";
 // Structured conversation attributes: one JSON array of `{"role", "content"}` entries
 // each, replacing the per-message indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` keys.
-const INPUT_ATTRIBUTE = "input";
-const OUTPUT_ATTRIBUTE = "output";
+export const INPUT_ATTRIBUTE = "input";
+export const OUTPUT_ATTRIBUTE = "output";
 // Decision input item types that carry a tool invocation, mapped to the key holding its arguments.
 const DECISION_TOOL_CALL_ARGUMENT_KEYS: Record<string, string> = {
   function_call: "arguments",
   custom_tool_call: "input",
 };
 const DECISION_TOOL_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output"]);
-// A data URL's header (`data:<mime>;base64,`) is short; only this many leading
-// characters are scanned for its comma so a large non-data-URL string is not walked.
-const MAX_DATA_URL_HEADER_LEN = 256;
 // Decisions API (`client.decisions.create`): the questions are recorded as the last
 // `input` entry and the answers as the `output` entry, each holding a JSON array.
 const DECISION_QUESTIONS_ROLE = "user";
 const DECISION_ANSWERS_ROLE = "assistant";
 // The questions entry may take at most 1/N of the `input` attribute, leaving the rest for the input items.
 const DECISION_QUESTIONS_MAX_SHARE = 2;
-// Used when NETRA_SPAN_ATTRIBUTE_MAX_SIZE is not a positive number; matches Config's default.
-const DEFAULT_ATTRIBUTE_MAX_SIZE = 30000;
-// Separator `JSON.stringify` puts between array items; used when arrays are assembled from pre-encoded items.
-const JSON_ITEM_SEPARATOR = ",";
 
 /** A decision input entry: tool calls and their outputs also carry the call id. */
-type DecisionInputMessage = TracedMessage & { tool_call_id?: string };
+export type DecisionInputMessage = TracedMessage & { tool_call_id?: string };
+
+/** A provider-reported cost covers the whole call (prompt, completion, cache read and write). */
+const PROVIDER_REPORTED_USAGE_TYPE = "total";
+const CUSTOM_USAGE_ATTRIBUTE = `${Config.LIBRARY_NAME}.usage`;
 
 /**
  * OpenAI-specific request attributes.
@@ -95,6 +97,73 @@ export function setResponseAttributes(
 }
 
 /**
+ * Return true for a finite, non-negative number.
+ * Rejects NaN, Infinity, negative values, booleans, and non-numbers.
+ */
+function isValidCost(value: unknown): value is number {
+  if (typeof value === "boolean" || typeof value !== "number") return false;
+  return Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Resolve the USD cost a provider reported in `usage.cost` (e.g. OpenRouter).
+ *
+ * OpenRouter reports `cost` in credits, where one credit is one US dollar.
+ * For BYOK calls (`is_byok` is true) `cost` is only OpenRouter's fee, so
+ * `cost_details.upstream_inference_cost` is added to give the real spend.
+ * For non-BYOK calls the upstream cost equals `cost` and is not added.
+ *
+ * @returns The cost in USD, or undefined when `cost` is absent or invalid,
+ *          or when a BYOK call lacks a valid upstream cost. undefined means
+ *          the backend should price the span from its token counts instead.
+ */
+function resolveProviderReportedCost(
+  usage: Record<string, unknown>,
+): number | undefined {
+  const cost = usage.cost;
+  if (!isValidCost(cost)) return undefined;
+
+  if (usage.is_byok !== true) return cost;
+
+  const costDetails = usage.cost_details;
+  const upstreamCost =
+    typeof costDetails === "object" && costDetails !== null
+      ? (costDetails as Record<string, unknown>).upstream_inference_cost
+      : undefined;
+
+  if (!isValidCost(upstreamCost)) {
+    NetraLogger.debug(
+      "BYOK usage has no valid upstream_inference_cost; skipping provider-reported cost",
+    );
+    return undefined;
+  }
+
+  return cost + upstreamCost;
+}
+
+/**
+ * Record a provider-reported cost as a single "total" Netra custom usage entry.
+ *
+ * Token counts are not repeated here (`units_used` is omitted from the JSON)
+ * because they are already recorded as `gen_ai.usage.*` attributes.
+ */
+function setCustomUsageAttribute(
+  span: Span,
+  usage: Record<string, unknown>,
+  model: string,
+): void {
+  const costInUsd = resolveProviderReportedCost(usage);
+  if (costInUsd === undefined) return;
+
+  const entry: Omit<UsageModel, "units_used"> = {
+    model,
+    usage_type: PROVIDER_REPORTED_USAGE_TYPE,
+    cost_in_usd: costInUsd,
+  };
+  span.setAttribute(CUSTOM_USAGE_ATTRIBUTE, JSON.stringify([entry]));
+}
+
+/**
  * Record a Decisions API request's input and questions as `input`, without ever failing the call.
  *
  * Both are caller content, so nothing is recorded when content tracing is off.
@@ -121,12 +190,6 @@ function setDecisionRequestAttributes(
   } catch (error) {
     NetraLogger.warn("Failed to record OpenAI decision input:", error);
   }
-}
-
-/** The attribute length limit decision capture budgets against. */
-function attributeMaxSize(): number {
-  const size = Config.SPAN_ATTRIBUTE_MAX_SIZE;
-  return Number.isFinite(size) && size > 0 ? size : DEFAULT_ATTRIBUTE_MAX_SIZE;
 }
 
 /**
@@ -218,38 +281,10 @@ function decisionInputEntry(
  * and at most `maxLen` characters of text across all parts kept before
  * anything is encoded.
  */
-function asPromptContent(content: unknown, maxLen: number): string {
+export function asPromptContent(content: unknown, maxLen: number): string {
   const elided = withoutInlineData(content, new CharBudget(maxLen));
   const rendered = typeof elided === "string" ? elided : toJson(elided);
   return sliceText(rendered, maxLen);
-}
-
-/**
- * JSON-encode `entry`, shortening its `content` until the encoding fits `maxLen`.
- *
- * Escaping makes the encoded content longer than the raw text (quotes,
- * backslashes and control characters), so the content is cut in proportion to
- * how far over the limit the encoding is and re-encoded.
- *
- * @returns The encoded entry, or undefined when not even an empty `content` fits.
- */
-function encodeEntryWithin(entry: DecisionInputMessage, maxLen: number): string | undefined {
-  let content = entry.content;
-  const overhead = JSON.stringify({ ...entry, content: "" }).length;
-  if (overhead > maxLen) return undefined;
-  const contentBudget = maxLen - overhead;
-  for (;;) {
-    const encoded = JSON.stringify({ ...entry, content });
-    const encodedContentLen = encoded.length - overhead;
-    if (encodedContentLen <= contentBudget) return encoded;
-    const keep = Math.floor((content.length * contentBudget) / encodedContentLen);
-    content = sliceText(content, Math.min(keep, content.length - 1));
-  }
-}
-
-/** Join already-encoded JSON values into a JSON array, formatted as `JSON.stringify` would. */
-function joinJsonArray(encodedItems: string[]): string {
-  return "[" + encodedItems.join(JSON_ITEM_SEPARATOR) + "]";
 }
 
 /**
@@ -300,7 +335,7 @@ function encodeItemsWithin(items: unknown[], maxLen: number): string[] {
  * @returns The encoded entry, or undefined when `items` is non-empty and not
  *          even the first item fits.
  */
-function itemsEntry(items: unknown[], role: string, maxLen: number): string | undefined {
+export function itemsEntry(items: unknown[], role: string, maxLen: number): string | undefined {
   const encoded = encodeItemsWithin(items, maxLen);
   const envelopeLen = JSON.stringify({ role, content: "" }).length;
   const escapedLengths = encoded.map((value) => JSON.stringify(value).length - '""'.length);
@@ -327,111 +362,6 @@ export function decisionQuestionsEntry(questions: unknown): string | undefined {
 }
 
 /**
- * JSON-encode `value` as valid JSON, whatever it holds.
- *
- * Functions, symbols and bigints become strings; anything `JSON.stringify`
- * still cannot encode is recorded as a JSON string of its `safeStringify` text.
- */
-function toJson(value: unknown): string {
-  try {
-    const json = JSON.stringify(value, (_key, val) => {
-      if (typeof val === "bigint") return val.toString();
-      if (typeof val === "function") return `[Function: ${val.name || "anonymous"}]`;
-      if (typeof val === "symbol") return val.toString();
-      return val;
-    });
-    if (json !== undefined) return json;
-  } catch {
-    // Fall through to a string rendering below.
-  }
-  return JSON.stringify(safeStringify(value));
-}
-
-/** Cut `text` to at most `maxLen` UTF-16 units without splitting a surrogate pair. */
-function sliceText(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  let end = Math.max(maxLen, 0);
-  const lastCode = text.charCodeAt(end - 1);
-  if (end > 0 && lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
-  return text.slice(0, end);
-}
-
-/** Characters of string content one copy may still keep, shared across the whole walk. */
-class CharBudget {
-  constructor(public remaining: number) {}
-
-  /** Return as much of `text` as the budget still allows, and charge it. */
-  take(text: string): string {
-    const kept = sliceText(text, this.remaining);
-    this.remaining -= kept.length;
-    return kept;
-  }
-}
-
-/**
- * Return a short placeholder if `value` is a base64 data URL, else undefined.
- * `data:image/png;base64,...` becomes `[image]`; any other media type becomes `[file]`.
- */
-function dataUrlPlaceholder(value: string): string | undefined {
-  if (!value.startsWith("data:")) return undefined;
-  const headerEnd = value.slice(0, MAX_DATA_URL_HEADER_LEN).indexOf(",");
-  if (headerEnd === -1 || !value.slice(0, headerEnd).endsWith(";base64")) {
-    return undefined;
-  }
-  return value.startsWith("data:image/") ? "[image]" : "[file]";
-}
-
-/**
- * Copy `value` with every base64 data URL replaced by a short placeholder.
- *
- * Image parts usually carry their bytes as base64 data URLs; serialising those
- * in full only for the attribute length limit to cut them leaves unreadable
- * base64 on the span. When a `budget` is given, all the strings in the copy
- * together keep at most that many characters, and array items past the point
- * it runs out are left out, so serialising the copy never encodes more text
- * than the attribute could hold, however the content is split into parts.
- * The caller's objects are never mutated.
- */
-function withoutInlineData(
-  value: unknown,
-  budget?: CharBudget,
-  seen = new WeakSet<object>(),
-): unknown {
-  if (typeof value === "string") {
-    const placeholder = dataUrlPlaceholder(value);
-    if (placeholder !== undefined) {
-      if (budget) budget.remaining -= placeholder.length;
-      return placeholder;
-    }
-    return budget ? budget.take(value) : value;
-  }
-  if (value === null || typeof value !== "object") return value;
-  if (seen.has(value)) return "[Circular]";
-  seen.add(value);
-
-  let copy: unknown = value;
-  if (Array.isArray(value)) {
-    const items: unknown[] = [];
-    for (const item of value) {
-      if (budget && budget.remaining <= 0) break;
-      items.push(withoutInlineData(item, budget, seen));
-    }
-    copy = items;
-  } else if (isPlainObject(value)) {
-    copy = Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, withoutInlineData(item, budget, seen)]),
-    );
-  }
-  seen.delete(value);
-  return copy;
-}
-
-function isPlainObject(value: object): value is Record<string, unknown> {
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/**
  * Record a Decisions API response's `answers`, in question order, as the span's `output`.
  *
  * `output` holds a single assistant entry whose `content` is the answers as a
@@ -455,71 +385,4 @@ function setDecisionAnswerAttributes(
     // Runs after the call succeeded; never cost the user their response.
     NetraLogger.warn("Failed to record OpenAI decision answers:", error);
   }
-}
-
-/**
- * Return true for a finite, non-negative number.
- * Rejects NaN, Infinity, negative values, booleans, and non-numbers.
- */
-function isValidCost(value: unknown): value is number {
-  if (typeof value === "boolean" || typeof value !== "number") return false;
-  return Number.isFinite(value) && value >= 0;
-}
-
-/**
- * Resolve the USD cost a provider reported in `usage.cost` (e.g. OpenRouter).
- *
- * OpenRouter reports `cost` in credits, where one credit is one US dollar.
- * For BYOK calls (`is_byok` is true) `cost` is only OpenRouter's fee, so
- * `cost_details.upstream_inference_cost` is added to give the real spend.
- * For non-BYOK calls the upstream cost equals `cost` and is not added.
- *
- * @returns The cost in USD, or undefined when `cost` is absent or invalid,
- *          or when a BYOK call lacks a valid upstream cost. undefined means
- *          the backend should price the span from its token counts instead.
- */
-function resolveProviderReportedCost(
-  usage: Record<string, unknown>,
-): number | undefined {
-  const cost = usage.cost;
-  if (!isValidCost(cost)) return undefined;
-
-  if (usage.is_byok !== true) return cost;
-
-  const costDetails = usage.cost_details;
-  const upstreamCost =
-    typeof costDetails === "object" && costDetails !== null
-      ? (costDetails as Record<string, unknown>).upstream_inference_cost
-      : undefined;
-
-  if (!isValidCost(upstreamCost)) {
-    NetraLogger.debug(
-      "BYOK usage has no valid upstream_inference_cost; skipping provider-reported cost",
-    );
-    return undefined;
-  }
-
-  return cost + upstreamCost;
-}
-
-/**
- * Record a provider-reported cost as a single "total" Netra custom usage entry.
- *
- * Token counts are not repeated here (`units_used` is omitted from the JSON)
- * because they are already recorded as `gen_ai.usage.*` attributes.
- */
-function setCustomUsageAttribute(
-  span: Span,
-  usage: Record<string, unknown>,
-  model: string,
-): void {
-  const costInUsd = resolveProviderReportedCost(usage);
-  if (costInUsd === undefined) return;
-
-  const entry: Omit<UsageModel, "units_used"> = {
-    model,
-    usage_type: PROVIDER_REPORTED_USAGE_TYPE,
-    cost_in_usd: costInUsd,
-  };
-  span.setAttribute(CUSTOM_USAGE_ATTRIBUTE, JSON.stringify([entry]));
 }

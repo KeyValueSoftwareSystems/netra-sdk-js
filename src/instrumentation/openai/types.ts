@@ -17,7 +17,9 @@ export type WrapperFn = (
 export type StreamResponse = {
   choices: Array<Record<string, unknown>>;
   model: string;
+  id?: string;
   usage?: unknown;
+  incomplete_details?: unknown;
 };
 
 export interface InstrumentorOptions {
