@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api";
 import OpenAI from "openai";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { settle, setupTracing } from "./__fixtures__/llm-test-utils";
+import { captureUnhandledRejections, settle, setupTracing } from "./__fixtures__/llm-test-utils";
 import { workflow } from "./decorators";
 
 let tracing: ReturnType<typeof setupTracing>;
@@ -143,5 +143,61 @@ describe("a decorated function that returns", () => {
     await settle();
     expect(query.runs).toBe(0);
     expect(spans()).toEqual([{ status: SpanStatusCode.UNSET, output: undefined, exceptions: 0 }]);
+  });
+});
+
+/** Each case runs without and with Netra. The app must see the same number of unhandled rejections. */
+describe("unhandled rejections are the same as without Netra when the app", () => {
+  const failure = () => new Error("no");
+  const client = new OpenAI({
+    apiKey: "k", baseURL: "http://openai.test/v1", maxRetries: 0,
+    fetch: async () => new Response(JSON.stringify({ error: { message: "no" } }), { status: 400, headers: { "content-type": "application/json" } }),
+  });
+  class Cancellable<T> extends Promise<T> {
+    cancel() {}
+  }
+  const sources: Record<string, () => any> = {
+    "a plain promise": () => Promise.reject(failure()),
+    "an OpenAI promise": () => client.models.retrieve("a"),
+    "an OpenAI page promise": () => client.models.list(),
+    "a promise subclass": () => new Cancellable((_resolve, reject) => setTimeout(() => reject(failure()), 5)),
+  };
+  const uses: Record<string, (promise: any) => unknown> = {
+    "ignores the result": () => {},
+    "awaits it": (p) => (async () => { try { await p; } catch { /* expected */ } })(),
+    "catches it": (p) => void p.catch(() => {}),
+    "chains without a catch": (p) => void p.then(() => {}),
+    "uses finally only": (p) => void p.finally(() => {}),
+    "calls a method that returns nothing": (p) => void p.cancel?.(),
+    "uses withResponse() and catches": (p) => void (p.withResponse?.() ?? p).catch(() => {}),
+    "uses asResponse() and ignores the error": (p) => void p.asResponse?.(),
+    "iterates and catches": (p) => (async () => { try { for await (const _ of p); } catch { /* expected */ } })(),
+  };
+  const count = async (run: () => unknown) => {
+    const rejections = captureUnhandledRejections();
+    await run();
+    await settle(40);
+    rejections.stop();
+    return rejections.seen.length;
+  };
+  const cases = Object.keys(uses).flatMap((use) => Object.keys(sources).map((source) => [use, source] as const));
+
+  it.each(cases)("%s of %s", async (use, source) => {
+    const raw = await count(() => uses[use](sources[source]()));
+    const traced = await count(() => uses[use](workflow(() => sources[source]())()));
+    expect(traced).toBe(raw);
+    expect(spans()).toMatchObject([{ status: SpanStatusCode.ERROR, exceptions: 1 }]);
+  });
+
+  it.each<[string, () => AsyncIterable<unknown>, (stream: any) => unknown]>([
+    ["leaves a stream early", () => (async function* () { yield 1; throw failure(); })(), async (s) => { for await (const _ of s) break; }],
+    ["ignores a failing read", () => (async function* () { throw failure(); yield 1; })(), (s) => void s.next()],
+    ["drops a stream unread", () => (async function* () { throw failure(); yield 1; })(), () => {}],
+    ["cancels a stream whose cancel fails", () => new ReadableStream({ cancel: () => { throw failure(); } }) as never, (s) => void s.cancel()],
+    ["cancels a web stream", () => new ReadableStream({ start: (c) => c.enqueue(1) }) as never, (s) => s.cancel()],
+    ["catches a failing read", () => (async function* () { throw failure(); yield 1; })(), (s) => void s.next().catch(() => {})],
+  ])("%s", async (_label, source, use) => {
+    const raw = await count(() => use(source()));
+    expect(await count(() => use(workflow(() => source())()))).toBe(raw);
   });
 });

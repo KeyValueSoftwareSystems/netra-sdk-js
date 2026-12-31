@@ -35,6 +35,12 @@ function observe(source: unknown) {
   return { seen, stream: () => wrapAsyncIterable(source as AsyncIterable<unknown>, callbacks) };
 }
 
+/** Garbage collection and a busy machine make the end arrive late. */
+const untilEnded = async (seen: { ends: string[] }) => {
+  for (let i = 0; i < 200 && seen.ends.length === 0; i++) await tick();
+  await tick(20); // a second end would show here
+};
+
 const webStream = (count = 4, failAt = -1) => {
   let i = 0;
   return new ReadableStream<string>(
@@ -118,7 +124,7 @@ describe("a stream read to the end is not cancelled when", () => {
   it.each(WAYS)("%s", async (_label, source, readAll) => {
     const { stream, seen } = observe(source());
     expect(await readAll(stream())).toEqual(ALL);
-    await tick(30);
+    await untilEnded(seen);
     expect(seen.ends).toEqual(["ok"]);
   });
 
@@ -128,7 +134,7 @@ describe("a stream read to the end is not cancelled when", () => {
       expect(await read(Readable.fromWeb(observed.stream(), { objectMode: true }))).toEqual(ALL);
       return observed.seen;
     })();
-    for (let i = 0; i < 100 && seen.ends.length === 0; i++) await tick();
+    await untilEnded(seen);
     expect(seen.ends).toHaveLength(1);
     expect(["ok", "unknown"]).toContain(seen.ends[0]);
   });
@@ -143,7 +149,7 @@ describe("a stream read to the end is not cancelled when", () => {
       expect(await observed.stream().readSomehow()).toBe("text");
       return observed.seen;
     })();
-    for (let i = 0; i < 50 && seen.ends.length === 0; i++) await tick();
+    await untilEnded(seen);
     expect(seen.ends).toEqual(["unknown"]);
   });
 });
@@ -164,7 +170,7 @@ describe("a Node stream", () => {
   it("that the app destroys early is cancelled", async () => {
     const { stream, seen } = observe(Readable.from(generate()));
     stream().destroy();
-    await tick(20);
+    await untilEnded(seen);
     expect(seen.ends).toEqual(["cancelled"]);
   });
 
@@ -205,7 +211,7 @@ describe("a stream helper that reads by itself", () => {
       const { stream, seen } = observe(new Helper(outcome));
       const settled = await stream().finalContent().then((text: string) => text, (error: Error) => error.message);
       expect(settled).toBe(outcome === "text" ? "text" : "lost");
-      await tick(30);
+      await untilEnded(seen);
       expect(seen.ends).toEqual([end]);
       expect(seen.errors).toHaveLength(errors);
     },
@@ -215,7 +221,7 @@ describe("a stream helper that reads by itself", () => {
     const rejections = captureUnhandledRejections();
     const { stream, seen } = observe(new Helper(outcome));
     stream().on("text", () => {});
-    await tick(80);
+    await untilEnded(seen);
     rejections.stop();
     expect(seen.ends).toEqual([end]);
   });

@@ -252,14 +252,22 @@ function withObservedResponse(
   onError: (error: unknown) => void,
 ): StreamResult {
   const observed: StreamResult = { ...result, stream };
+  let response: Promise<unknown> | undefined;
   return Object.defineProperty(observed, "response", {
     enumerable: true,
     get() {
-      result.response?.then(
-        (value) => observed.stream && onComplete(value),
-        (error) => observed.stream && onError(error),
+      // The app gets the promise that rejects again, so an error it ignores is still unhandled.
+      response ??= result.response?.then(
+        (value) => {
+          if (observed.stream) onComplete(value);
+          return value;
+        },
+        (error) => {
+          if (observed.stream) onError(error);
+          throw error;
+        },
       );
-      return result.response;
+      return response;
     },
   });
 }

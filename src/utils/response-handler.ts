@@ -83,6 +83,8 @@ export interface APIPromiseLike<T = unknown> extends Promise<T> {
 export interface WrapOptions {
   /** Return the SDK's own object, routing only then/catch/finally through Netra. */
   preserveOriginal?: object;
+  /** With `preserveOriginal`: a rejection nobody handles is still reported as unhandled, as without Netra. */
+  reportsUnhandled?: boolean;
   /** Hand an `APIPromise` back to the app as an `APIPromise`; see `wrapPromise`. */
   deriveAPIPromise?: boolean;
 }
@@ -697,7 +699,8 @@ export function wrapPromise<T>(
   // The caller may consume the original through an SDK method and never
   // touch this promise; mark it handled so a rejection can't crash the process.
   // The caller still sees the error through its own then/catch.
-  instrumentedPromise.catch(() => {});
+  const markHandled = () => void instrumentedPromise.catch(() => {});
+  if (!options.reportsUnhandled) markHandled();
 
   const original = options.preserveOriginal as any;
   return new Proxy(instrumentedPromise, {
@@ -712,6 +715,7 @@ export function wrapPromise<T>(
       // same result with a wrapped stream.
       if (prop === "withResponse" && typeof original.withResponse === "function") {
         return async (...args: any[]) => {
+          markHandled();
           const result = await original.withResponse(...args);
           if (result && isAsyncIterable(result.data)) {
             // The SDK caches its parsed result, so `data` is the stream this
@@ -735,6 +739,7 @@ export function wrapPromise<T>(
       // nothing more can be observed, so end the span once the call returns.
       if (prop === "asResponse" && typeof original.asResponse === "function") {
         return async (...args: any[]) => {
+          markHandled();
           const response = await original.asResponse(...args);
           instrumentedPromise.then(
             (value) => {
@@ -747,9 +752,13 @@ export function wrapPromise<T>(
       }
       const originalValue = (original as any)[prop];
       if (originalValue !== undefined) {
-        if (typeof originalValue === "function")
-          return originalValue.bind(original);
-        return originalValue;
+        if (typeof originalValue !== "function" || prop === "constructor") return originalValue;
+        return (...args: any[]) => {
+          const result = originalValue.apply(original, args);
+          // The app sees the rejection through this promise or iterator instead.
+          if (isPromise(result) || typeof result?.next === "function") markHandled();
+          return result;
+        };
       }
       const value = Reflect.get(target, prop, receiver);
       if (typeof value === "function") return value.bind(target);
@@ -773,7 +782,7 @@ export function wrapResponse<T>(
   if (isNativePromise(response)) {
     // A subclass keeps its own methods.
     const isPlain = Object.getPrototypeOf(response) === Promise.prototype;
-    return wrapPromise(response as any, callbacks, options ?? (isPlain ? undefined : { preserveOriginal: response })) as T;
+    return wrapPromise(response as any, callbacks, options ?? (isPlain ? undefined : { preserveOriginal: response, reportsUnhandled: true })) as T;
   }
 
   if (isRunningThenable(response)) {

@@ -77,6 +77,8 @@ function finalizeSpanSuccess(
 
 abstract class BaseStreamHandler {
   protected completeResponse: StreamResponse = { choices: [], model: "" };
+  /** Text of the Responses API so far, by output item and part. Its final response has all of it again. */
+  private readonly responseTexts = new Map<string, string>();
   /** The Responses API sends its final response in the last chunk. */
   protected isResponseComplete = false;
   // Assigned via defineHidden in constructor (non-enumerable to avoid circular JSON)
@@ -137,6 +139,11 @@ abstract class BaseStreamHandler {
       this.completeResponse.usage = chunkDict.usage;
     }
 
+    if (chunkDict.type === "response.output_text.delta" || chunkDict.type === "response.refusal.delta") {
+      const part = `${chunkDict.output_index}:${chunkDict.content_index}`;
+      this.responseTexts.set(part, (this.responseTexts.get(part) ?? "") + String(chunkDict.delta ?? ""));
+    }
+
     // Responses API: final response object arrives in a chunk. An incomplete response
     // (e.g. cut at max_output_tokens) still carries the output produced so far.
     const responseChunk = chunkDict.response as
@@ -195,6 +202,13 @@ abstract class BaseStreamHandler {
     // past the event limit each one still allocates and shifts (JS-PERF-014).
     if (NetraLogger.isDebugMode()) {
       this.span.addEvent("llm.content.completion.chunk");
+    }
+  }
+
+  /** Records the text of a Responses API stream that ended before its final response. */
+  protected addPartialResponse(): void {
+    for (const content of this.responseTexts.values()) {
+      this.completeResponse.choices.push({ message: { role: "assistant", content } });
     }
   }
 
@@ -294,6 +308,7 @@ class AsyncStreamCollector extends BaseStreamHandler {
   }
 
   finish(end: ResponseEnd): void {
+    if (!this.isResponseComplete) this.addPartialResponse();
     setResponseAttributes(this.span, this.completeResponse as Record<string, unknown>);
     this.span.setAttribute(
       "llm.response.duration",

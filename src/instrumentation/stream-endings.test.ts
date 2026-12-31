@@ -77,7 +77,7 @@ function serveResponses(reply: Reply): void {
   server.handle((_req, res) => {
     const events: Array<{ event: string; data: unknown }> = reply.texts.map((delta) => ({
       event: "response.output_text.delta",
-      data: { type: "response.output_text.delta", delta },
+      data: { type: "response.output_text.delta", output_index: 0, content_index: 0, delta },
     }));
     if (reply.finished) {
       const output = [{ type: "message", content: [{ type: "output_text", text: reply.texts.join("") }] }];
@@ -134,8 +134,7 @@ const LIBRARIES: Library[] = [
     spanName: "openai.response",
     chunksToFinish: 3,
     okStatus: SpanStatusCode.OK,
-    // The text is in the final response only.
-    recordsText: false,
+    recordsText: true,
     open: async (reply, signal) => {
       serveResponses(reply);
       return openai.responses.create({ model: "m", input: "Hi", stream: true }, { signal });
@@ -360,6 +359,12 @@ describe.each(LIBRARIES)("a stream of $name", (library) => {
       vi.restoreAllMocks();
     }
   });
+});
+
+it("an OpenAI response read to the end has its text once", async () => {
+  serveResponses({ texts: TEXTS, finished: true });
+  for await (const _ of await openai.responses.create({ model: "m", input: "Hi", stream: true }));
+  expect(JSON.parse(String(tracing.spans("openai.response")[0].attributes.output))).toMatchObject([{ role: "assistant", content: "Hello" }]);
 });
 
 describe("OpenAI streams", () => {
