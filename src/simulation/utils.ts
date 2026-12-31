@@ -1,6 +1,13 @@
 import axios from "axios";
 import pLimit from "p-limit";
 import { NetraLogger } from "../netraLogger";
+import {
+    assertSafeDownloadUrl,
+    checkDownloadUrl,
+    DownloadAgents,
+    MAX_DOWNLOAD_REDIRECTS,
+    maxDownloadBytes,
+} from "./download-guard";
 import { FileData, ProcessedFile, TaskResult } from "./models";
 import { BaseTask } from "./task";
 
@@ -27,11 +34,13 @@ export function formatTraceId(traceId: number): string {
  *
  * @param datasetId - The dataset identifier to validate
  * @param task - The task function to validate
+ * @param maxTurns - The turn limit to validate
  * @returns True if inputs are valid, false otherwise
  */
 export function validateSimulationInputs(
     datasetId: string,
     task: BaseTask,
+    maxTurns: number,
 ): boolean {
     if (!datasetId) {
         NetraLogger.notice("error", `${LOG_PREFIX}: dataset_id is required`);
@@ -39,6 +48,10 @@ export function validateSimulationInputs(
     }
     if (!(task instanceof BaseTask)) {
         NetraLogger.notice("error", `${LOG_PREFIX}: task must be a BaseTask instance`);
+        return false;
+    }
+    if (!Number.isInteger(maxTurns) || maxTurns <= 0) {
+        NetraLogger.notice("error", `${LOG_PREFIX}: maxTurns must be a positive whole number, got ${maxTurns}`);
         return false;
     }
     return true;
@@ -89,11 +102,23 @@ async function _downloadSingleFile(
     timeoutMs: number,
     signal?: AbortSignal,
 ): Promise<ProcessedFile> {
+    let agents: DownloadAgents | undefined;
     try {
+        // Checked before the request as well as by the agents at connection time:
+        // behind an HTTP proxy, the proxy resolves the host, not the agents.
+        const downloadAgents = new DownloadAgents(await assertSafeDownloadUrl(fileData.downloadUrl));
+        agents = downloadAgents;
         const response = await axios.get(fileData.downloadUrl, {
             responseType: "arraybuffer",
             timeout: timeoutMs,
             signal,
+            maxRedirects: MAX_DOWNLOAD_REDIRECTS,
+            maxContentLength: maxDownloadBytes(),
+            httpAgent: agents.httpAgent,
+            httpsAgent: agents.httpsAgent,
+            beforeRedirect: (options) => {
+                downloadAgents.addTarget(checkDownloadUrl(options.href));
+            },
         });
 
         const encoded = Buffer.from(response.data).toString("base64");
@@ -122,6 +147,8 @@ async function _downloadSingleFile(
         throw new Error(
             `Failed to download file '${fileData.fileName}': ${reason}`,
         );
+    } finally {
+        agents?.destroy();
     }
 }
 

@@ -3,11 +3,13 @@ import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
+import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect } from "../utils/redirects";
 import { ConversationResponse, SimulationItem } from "./models";
 import { parseFiles } from "./utils";
 
 const LOG_PREFIX = "netra.simulation";
 const DEFAULT_TIMEOUT = 10000; // 10 seconds in milliseconds
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * Result from initializing a simulation run (two-phase flow).
@@ -22,6 +24,7 @@ export interface InitializeRunResult {
  */
 export class SimulationHttpClient {
     private client: AxiosInstance | null = null;
+    private timeoutMs = DEFAULT_TIMEOUT;
 
     constructor(config: Config) {
         this.client = this._createClient(config);
@@ -41,12 +44,18 @@ export class SimulationHttpClient {
         const baseURL = this._resolveBaseUrl(endpoint);
         const headers = this._buildHeaders(config);
         const timeout = this._getTimeout();
+        this.timeoutMs = timeout;
 
         try {
             const instance = axios.create({
                 baseURL,
                 headers,
                 timeout,
+                maxContentLength: MAX_API_RESPONSE_BYTES,
+                maxRedirects: MAX_API_REDIRECTS,
+                beforeRedirect: (options, _response, request) => {
+                    resolveApiRedirect(options.href, request.url);
+                },
             });
 
             // Inject W3C trace context (traceparent/tracestate) into every
@@ -55,6 +64,11 @@ export class SimulationHttpClient {
                 (config) => {
                     const traceHeaders = injectTraceContextHeaders({});
                     Object.assign(config.headers, traceHeaders);
+                    // axios' own timeout ends when the response starts. The signal
+                    // also covers the body and redirects, and keeps no process alive.
+                    if (timeout > 0) {
+                        config.signal = AbortSignal.timeout(Math.min(Math.ceil(timeout), MAX_TIMER_MS));
+                    }
                     return config;
                 },
                 (error) => Promise.reject(error),
@@ -330,6 +344,10 @@ export class SimulationHttpClient {
      * Extract error message from response or exception.
      */
     private _extractErrorMessage(error: any): string {
+        // The time limit is the only thing that cancels a call.
+        if (axios.isCancel(error)) {
+            return `timed out after ${this.timeoutMs / 1000}s`;
+        }
         if (axios.isAxiosError(error)) {
             const axiosError = error as AxiosError;
             if (axiosError.response?.data) {

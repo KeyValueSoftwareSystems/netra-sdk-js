@@ -29,6 +29,7 @@ import { executeTask, validateSimulationInputs } from "./utils";
 
 const LOG_PREFIX = "netra.simulation";
 const SPAN_NAME = "Netra.Simulation.TestRun";
+const DEFAULT_MAX_TURNS = 50;
 
 
 export interface SimulationOptions {
@@ -37,6 +38,11 @@ export interface SimulationOptions {
     task: BaseTask;
     context?: Record<string, any>;
     maxConcurrency?: number;  // default: 5
+    /**
+     * Most turns one conversation may take, a positive whole number (default: 50).
+     * A conversation that passes it fails. A lower limit set in the scenario still applies.
+     */
+    maxTurns?: number;
     hooks?: SimulationHooks;
 }
 
@@ -73,10 +79,11 @@ export class Simulation {
             task,
             context,
             maxConcurrency = 5,
+            maxTurns = DEFAULT_MAX_TURNS,
             hooks,
         } = options;
 
-        if (!validateSimulationInputs(datasetId, task)) {
+        if (!validateSimulationInputs(datasetId, task, maxTurns)) {
             return null;
         }
 
@@ -239,6 +246,7 @@ export class Simulation {
                     simulationItems,
                     task,
                     maxConcurrency,
+                    maxTurns,
                     hooks,
                     sharedContext,
                     setupContexts,
@@ -268,6 +276,7 @@ export class Simulation {
         runItems: SimulationItem[],
         task: BaseTask,
         maxConcurrency: number,
+        maxTurns: number,
         hooks: SimulationHooks | undefined,
         sharedContext: Record<string, any> | null,
         setupContexts: Map<string, Record<string, any> | null>,
@@ -290,6 +299,7 @@ export class Simulation {
                     runId,
                     runItem,
                     task,
+                    maxTurns,
                     hooks,
                     setupContext,
                 );
@@ -427,6 +437,7 @@ export class Simulation {
         runId: string,
         runItem: SimulationItem,
         task: BaseTask,
+        maxTurns: number,
         hooks: SimulationHooks | undefined,
         setupContext: Record<string, any> | null,
     ): Promise<ConversationResult> {
@@ -436,7 +447,16 @@ export class Simulation {
         let sessionId: string | null = null;
         let rawFiles: FileData[] = initialFiles ?? [];
 
-        while (true) {
+        for (let turn = 1; ; turn++) {
+            if (turn > maxTurns) {
+                const errorMsg = `Conversation did not stop within maxTurns (${maxTurns})`;
+                NetraLogger.notice("error", `${LOG_PREFIX}: ${errorMsg}, run_item_id=${runItemId}`);
+                await this._client.reportFailure(runId, runItemId, errorMsg);
+                const itemResult: ConversationResult = { runItemId, success: false, error: errorMsg, turnId };
+                await this._runAfterHooks(runId, runItemId, datasetItemId, hooks, itemResult as any, setupContext);
+                return itemResult;
+            }
+
             const span = new SpanWrapper(
                 SPAN_NAME,
                 { [Config.TRACE_ORIGIN_KEY]: Config.TRACE_ORIGIN_EVALUATION },
@@ -489,8 +509,11 @@ export class Simulation {
                     return itemResult;
                 }
 
-                message = response.nextUserMessage!;
-                turnId = response.nextTurnId!;
+                if (!response.nextTurnId || response.nextUserMessage === undefined) {
+                    throw new Error("Conversation response has no next turn and did not stop");
+                }
+                message = response.nextUserMessage;
+                turnId = response.nextTurnId;
                 rawFiles = response.nextFiles || [];
             } catch (error) {
                 const errorMsg = error instanceof Error ? error.message : String(error);
