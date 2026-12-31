@@ -311,7 +311,17 @@ describe("runSimulation attachments", () => {
         expect(files.seen).toEqual([]);
     });
 
-    it("refuses a name whose address turns private between the check and the connection", async () => {
+    it("refuses a redirect to a name that resolves to a private address", async () => {
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as never);
+        const files = await serve((_request, res) => redirect(res, 302, "https://vault.example.test/b.txt"));
+        const { error } = await runWithAttachment(`${files.url}/a.txt`);
+        expect(error).toContain("vault.example.test resolves to a private address");
+        expect(files.seen).toHaveLength(1);
+    });
+
+    it.each(["first", "after a redirect"])("refuses a name whose address turns private between the check and the connection, %s", async (position) => {
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
         vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as never);
         const lookup = dns.lookup;
         vi.spyOn(dns, "lookup").mockImplementation(((host: string, opts: any, callback: any) => {
@@ -319,7 +329,9 @@ describe("runSimulation attachments", () => {
             callback(null, [{ address: "127.0.0.1", family: 4 }]);
         }) as any);
         const tls = await serveHttpsUpgrade(200);
-        const { error } = await runWithAttachment(`https://files.example.test:${tls.port}/a.txt`);
+        const target = `https://files.example.test:${tls.port}/a.txt`;
+        const files = await serve((_request, res) => redirect(res, 302, target));
+        const { error } = await runWithAttachment(position === "first" ? target : `${files.url}/a.txt`);
         expect(error).toContain("resolves to a private address");
         expect(tls.connections).toEqual({ plain: 0, tls: 0 });
     });
