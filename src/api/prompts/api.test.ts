@@ -169,9 +169,20 @@ describe("Prompts.getPrompt caching", () => {
     );
 
     expect(getPromptVersion).toHaveBeenCalledTimes(1);
-    results[0]!.messages.push("changed");
-    results.slice(1).forEach((result) => expect(result).toEqual({ messages: [] }));
+    results.forEach((result, i) => result!.messages.push(i));
+    results.forEach((result, i) => expect(result).toEqual({ messages: [i] }));
     expect(await prompts.getPrompt({ name: "my-prompt", useCache: true })).toEqual({ messages: [] });
+  });
+
+  it("gives each waiting caller its own copy, even if one changes it at once", async () => {
+    getPromptVersion.mockResolvedValue({ data: { messages: [] } });
+    const change = async (i: number) => {
+      const prompt = await prompts.getPrompt({ name: "my-prompt", useCache: true });
+      prompt!.messages.push(i);
+      return prompt;
+    };
+
+    expect(await Promise.all([0, 1, 2].map(change))).toEqual([0, 1, 2].map((i) => ({ messages: [i] })));
   });
 
   it("asks again after a shared request failed", async () => {

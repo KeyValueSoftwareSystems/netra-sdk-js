@@ -71,7 +71,8 @@ export class Prompts {
         if (isCurrent()) this.inFlight.delete(cacheKey);
       });
     this.inFlight.set(cacheKey, request);
-    return structuredClone(await request);
+    // The cache and the waiting callers copy the answer before this caller gets it.
+    return request;
   }
 
   private async fetchPrompt(name: string, label: string): Promise<PromptResponse | null> {

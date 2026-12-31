@@ -83,6 +83,8 @@ describe("API call redirects", () => {
 
   it.each([
     { from: "http://api.example.test", to: "https://api.example.test/x", followed: true },
+    { from: "http://api.example.test:8080", to: "https://api.example.test/x", followed: true },
+    { from: "http://api.example.test:8080", to: "https://api.example.test:8443/x", followed: false },
     { from: "https://api.example.test", to: "http://api.example.test/x", followed: false },
     { from: "https://api.example.test", to: "https://api.example.test:8443/x", followed: false },
     { from: "https://api.example.test", to: "https://eu.api.example.test/x", followed: false },
@@ -265,6 +267,11 @@ describe("API call retries", () => {
   });
 });
 
+it("reads JSON that starts with a byte order mark", async () => {
+  const api = await serve((_request, res) => res.end("\uFEFF" + JSON.stringify({ data: { template: "ok" } })));
+  expect(await getPrompt(api.url)).toEqual({ template: "ok" });
+});
+
 describe("API calls with an endpoint that is not a URL", () => {
   it("return their failure value and log the setting, not the value", async () => {
     const config = configFor("not a url");
@@ -276,6 +283,14 @@ describe("API calls with an endpoint that is not a URL", () => {
 });
 
 describe("API calls with credentials in the endpoint", () => {
+  it("fail without printing them when a redirect adds them", async () => {
+    const api = await serve((_request, res) => redirect(res, 307, api.url.replace("//", "//user:hunter2@")));
+    expect(await getPrompt(api.url)).toBeNull();
+    expect(api.seen).toHaveLength(1);
+    expect(loggedText()).toContain("credentials");
+    expect(loggedText()).not.toContain("hunter2");
+  });
+
   it("fail without printing them", async () => {
     const config = configFor("http://user:hunter2@127.0.0.1:9");
     expect(await new Prompts(config).getPrompt({ name: "p" })).toBeNull();

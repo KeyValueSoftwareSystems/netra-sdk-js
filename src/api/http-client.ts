@@ -33,6 +33,13 @@ async function discardBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});
 }
 
+/** `fetch` refuses a URL with credentials too, but its error prints them. */
+function assertNoCredentials(url: URL): void {
+  if (url.username || url.password) {
+    throw new Error("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
+  }
+}
+
 function parseJson<T>(text: string): T {
   try {
     return JSON.parse(text) as T;
@@ -62,7 +69,8 @@ async function readBodyCapped(response: Response, maxBytes: number): Promise<str
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  // As response.json() does, this drops a leading byte order mark, which JSON.parse refuses.
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 export class NetraHttpClient {
@@ -196,8 +204,7 @@ export class NetraHttpClient {
   }
 
   /**
-   * The value is left out of the messages, because an endpoint can hold
-   * credentials. `fetch` refuses such a URL with an error that prints it.
+   * The value is left out of the message, because an endpoint can hold credentials.
    */
   private resolveUrl(path: string): URL {
     let url: URL;
@@ -206,9 +213,7 @@ export class NetraHttpClient {
     } catch {
       throw new Error("the API URL is not valid; check NETRA_OTLP_ENDPOINT");
     }
-    if (url.username || url.password) {
-      throw new Error("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
-    }
+    assertNoCredentials(url);
     return url;
   }
 
@@ -277,6 +282,7 @@ export class NetraHttpClient {
       }
       try {
         url = resolveApiRedirect(location, url);
+        assertNoCredentials(url);
       } catch (error) {
         throw new RefusedResponseError(error instanceof Error ? error.message : String(error));
       }
