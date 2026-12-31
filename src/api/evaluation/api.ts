@@ -305,8 +305,8 @@ export class Evaluation {
     NetraLogger.info("netra.evaluation: Initiated test run");
 
     const semaphore = new Semaphore(Math.max(1, maxConcurrency));
-    // Evaluators have their own limit: each waits up to 60 s for its span, and
-    // would hold up the tasks if both shared one.
+    // Evaluators have their own limit next to the tasks. Waiting for a span is
+    // not part of it, or slow ingestion would hold up the whole suite.
     const evaluatorSemaphore = new Semaphore(Math.max(1, maxConcurrency));
     const results: Array<Record<string, any>> = [];
     const bgEvalTasks: Promise<void>[] = [];
@@ -433,9 +433,11 @@ export class Evaluation {
       );
 
       if (evaluators && ctx.status === "completed") {
-        const evalTask = evaluatorSemaphore.run(() =>
-          this.runEvaluatorsForItem(runId, ctx, evaluators),
-        );
+        const evalTask = this.client
+          .waitForSpanIngestion(ctx.spanId)
+          .then(() =>
+            evaluatorSemaphore.run(() => this.runEvaluatorsForItem(runId, ctx, evaluators)),
+          );
         bgEvalTasks.push(evalTask);
       }
 
@@ -500,8 +502,6 @@ export class Evaluation {
     ctx: ItemContext,
     evaluators: any[],
   ): Promise<void> {
-    await this.client.waitForSpanIngestion(ctx.spanId);
-
     const evaluatorResults: Array<Record<string, any>> = [];
     for (const evaluator of evaluators) {
       try {

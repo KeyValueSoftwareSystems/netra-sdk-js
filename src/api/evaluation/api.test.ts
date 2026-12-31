@@ -334,6 +334,37 @@ describe("Evaluation dataset writes", () => {
 });
 
 describe("Evaluation.runTestSuite concurrency", () => {
+  it("does not hold an evaluator slot while waiting for a span", async () => {
+    const evaluation = new Evaluation(new Config());
+    let waiting = 0;
+    let spansArrived: () => void = () => {};
+    const arrival = new Promise<void>((resolve) => (spansArrived = resolve));
+    const evaluate = vi.fn(() => ({ evaluatorName: "check", result: true, isPassed: true }));
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      // No span arrives until all 10 items wait, which needs more than the 2 slots.
+      waitForSpanIngestion: async () => {
+        if (++waiting === 10) spansArrived();
+        await arrival;
+        return true;
+      },
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    const items = Array.from({ length: 10 }, (_, i) => ({ input: `q${i}` }));
+
+    await evaluation.runTestSuite(
+      "suite",
+      { items } as never,
+      async () => "answer",
+      [{ config: { name: "check", label: "Check", scoreType: "boolean" }, evaluate }],
+      2,
+    );
+
+    expect(evaluate).toHaveBeenCalledTimes(10);
+  });
+
   it("runs at most maxConcurrency evaluators at once", async () => {
     const evaluation = new Evaluation(new Config());
     (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
