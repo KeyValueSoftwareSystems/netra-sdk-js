@@ -1,23 +1,34 @@
+/// <reference lib="es2021.weakref" />
 import { Context, Span, trace } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NetraLogger } from "../netraLogger";
 
+/** An unfinished root span, held weakly, so one that nothing else uses can be freed. */
+interface TrackedRoot {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly span: WeakRef<Span>;
+}
+
 export class RootSpanProcessor implements SpanProcessor {
   /**
-   * Upper bound on tracked roots. A root that never ends, such as the span of a
-   * stream nobody reads, would otherwise stay here for the life of the process
-   * (JS-MEM-005). Past the cap the oldest root is dropped, which only costs it
-   * the annotations looked up by trace id. This bounds only what is kept here:
-   * SessionManager also holds spans from `Netra.startSpan()` until they end.
+   * Upper bound on tracked roots. Past it the oldest is forgotten, which only
+   * costs it the annotations looked up by trace id.
    */
   static readonly MAX_TRACKED_ROOTS = 10_000;
 
+  /** The root of a span, for as long as that span is in use. */
   private static _rootOf = new WeakMap<object, Span>();
 
-  private static readonly _rootSpans = new Map<string, Set<Span>>();
+  private static readonly _rootSpans = new Map<string, Set<TrackedRoot>>();
 
   /** Every root in `_rootSpans`, oldest first. */
-  private static readonly _openRoots = new Set<Span>();
+  private static readonly _openRoots = new Set<TrackedRoot>();
+
+  /** Forgets roots that never end and that the app no longer uses (JS-MEM-005). */
+  private static readonly _freedRoots = new FinalizationRegistry<TrackedRoot>((root) =>
+    RootSpanProcessor._forgetRoot(root),
+  );
 
   static getRootSpan(span: Span | ReadableSpan): Span | undefined {
     const root = RootSpanProcessor._rootOf.get(span);
@@ -61,8 +72,10 @@ export class RootSpanProcessor implements SpanProcessor {
           roots = new Set();
           RootSpanProcessor._rootSpans.set(ctx.traceId, roots);
         }
-        roots.add(span);
-        RootSpanProcessor._openRoots.add(span);
+        const root: TrackedRoot = { traceId: ctx.traceId, spanId: ctx.spanId, span: new WeakRef(span) };
+        roots.add(root);
+        RootSpanProcessor._openRoots.add(root);
+        RootSpanProcessor._freedRoots.register(span, root);
         if (RootSpanProcessor._openRoots.size > RootSpanProcessor.MAX_TRACKED_ROOTS) {
           const oldest = RootSpanProcessor._openRoots.values().next().value;
           if (oldest) RootSpanProcessor._forgetRoot(oldest);
@@ -88,7 +101,7 @@ export class RootSpanProcessor implements SpanProcessor {
       const roots = RootSpanProcessor._rootSpans.get(ctx.traceId);
       if (!roots) return;
       for (const root of roots) {
-        if (root === (span as unknown) || root.spanContext().spanId === ctx.spanId) {
+        if (root.spanId === ctx.spanId) {
           RootSpanProcessor._forgetRoot(root);
           break;
         }
@@ -109,18 +122,23 @@ export class RootSpanProcessor implements SpanProcessor {
     return Promise.resolve();
   }
 
-  private static _forgetRoot(root: Span): void {
+  private static _forgetRoot(root: TrackedRoot): void {
     RootSpanProcessor._openRoots.delete(root);
-    const { traceId } = root.spanContext();
-    const roots = RootSpanProcessor._rootSpans.get(traceId);
+    const roots = RootSpanProcessor._rootSpans.get(root.traceId);
     if (!roots) return;
     roots.delete(root);
-    if (roots.size === 0) RootSpanProcessor._rootSpans.delete(traceId);
+    if (roots.size === 0) RootSpanProcessor._rootSpans.delete(root.traceId);
   }
 
   private static _onlyOpenRoot(traceId: string): Span | undefined {
-    const roots = RootSpanProcessor._rootSpans.get(traceId);
-    return roots?.size === 1 ? roots.values().next().value : undefined;
+    let only: Span | undefined;
+    for (const root of RootSpanProcessor._rootSpans.get(traceId) ?? []) {
+      const span = root.span.deref();
+      if (!span) continue;
+      if (only) return undefined;
+      only = span;
+    }
+    return only;
   }
 
   private _isRootSpan(parentContext: Context | undefined): boolean {

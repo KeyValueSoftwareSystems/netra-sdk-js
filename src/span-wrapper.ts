@@ -11,7 +11,6 @@ import {
 } from "@opentelemetry/api";
 import { Config } from "./config";
 import { contextWithLocalBlockedPatterns } from "./processors/localfiltering-span-processor";
-import { SessionManager } from "./session-manager";
 import { ActionModel, SpanAttributes, SpanType, UsageModel } from "./types";
 
 export class SpanWrapper {
@@ -70,7 +69,6 @@ export class SpanWrapper {
     // propagates both parent-span and blocking baggage to child spans.
     if (this.span) {
       this.activeContext = trace.setSpan(ctx, this.span);
-      SessionManager.registerSpan(this.name, this.span);
     }
 
     return this;
@@ -106,7 +104,6 @@ export class SpanWrapper {
         }
       }
 
-      SessionManager.unregisterSpan(this.name, this.span);
       this.span.end();
     }
 

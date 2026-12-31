@@ -4,7 +4,7 @@
  * - SEC-018: concurrent decorated calls must keep their own workflow, agent
  *   and task names; entity scopes are per call, not a shared global stack.
  * - MEM-005: spans that never end must not stay reachable from module-level
- *   state (span registry, root-span map).
+ *   state (root-span map).
  */
 import { context, ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
@@ -18,7 +18,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agent, task, workflow } from "./decorators";
 import { RootSpanProcessor } from "./processors/root-span-processor";
 import { SessionSpanProcessor } from "./processors/session-span-processor";
-import { runWithEntity, SessionManager } from "./session-manager";
+import { SessionManager } from "./session-manager";
 
 const named = <T extends (...args: any[]) => any>(name: string, fn: T): T =>
   Object.defineProperty(fn, "name", { value: name });
@@ -44,16 +44,17 @@ describe("entity scopes", () => {
 
   beforeEach(() => exporter.reset());
 
+  // C-AC15
   it("SEC-018: concurrent requests keep their own workflow, agent and task names", async () => {
     const handle = (i: number) => {
       const step = task(named(`lookup-${i}`, async () => { await sleep((i * 13) % 25); return i; }));
       const ag = agent(named(`agent-${i}`, async () => { await sleep((i * 7) % 20); return step(); }));
       return workflow(named(`checkout-${i}`, async () => { await sleep((i * 5) % 15); return ag(); }))();
     };
-    await Promise.all(Array.from({ length: 12 }, (_, i) => handle(i)));
+    await Promise.all(Array.from({ length: 50 }, (_, i) => handle(i)));
 
     const lookups = spans(/^lookup-/);
-    expect(lookups).toHaveLength(12);
+    expect(lookups).toHaveLength(50);
     for (const s of lookups) {
       const i = s.name.split("-")[1];
       expect(s.attributes["netra.workflow.name"]).toBe(`checkout-${i}`);
@@ -79,31 +80,6 @@ describe("entity scopes", () => {
     await expect(boom()).rejects.toThrow("x");
     await task(named("after-failure", async () => "ok"))();
     expect(spans(/^after-failure$/)[0].attributes["netra.workflow.name"]).toBeUndefined();
-  });
-
-  it("MEM-005: spans are only registered inside a scope and the scope keeps its own registry", () => {
-    const tracer = provider.getTracer("t");
-    const loose = tracer.startSpan("loose");
-    SessionManager.registerSpan("loose", loose);
-    expect(SessionManager.getSpanByName("loose")).toBeUndefined();
-    loose.end();
-
-    runWithEntity("workflow", "w", () => {
-      const s = tracer.startSpan("scoped");
-      SessionManager.registerSpan("scoped", s);
-      expect(SessionManager.getSpanByName("scoped")).toBe(s);
-      runWithEntity("task", "t", () => {
-        expect(SessionManager.getSpanByName("scoped")).toBe(s);
-        const child = tracer.startSpan("child");
-        SessionManager.registerSpan("child", child);
-        child.end();
-      });
-      // A nested scope's registrations do not leak into the parent scope.
-      expect(SessionManager.getSpanByName("child")).toBeUndefined();
-      SessionManager.unregisterSpan("scoped", s);
-      expect(SessionManager.getSpanByName("scoped")).toBeUndefined();
-      s.end();
-    });
   });
 
   it("MEM-005: roots that never end are capped", () => {

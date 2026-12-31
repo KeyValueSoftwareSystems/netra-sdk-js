@@ -6,7 +6,7 @@ import { context, trace, Span, SpanStatusCode } from "@opentelemetry/api";
 import { Config } from "./config";
 import { isTraceContentEnabled } from "./instrumentation/utils";
 import { NetraLogger } from "./netraLogger";
-import { runWithEntity, SessionManager } from "./session-manager";
+import { runWithEntity } from "./session-manager";
 import { SpanType, DecoratorOptions } from "./types";
 import { wrapResponse } from "./utils/response-handler";
 import { safeStringify } from "./utils/serialization";
@@ -89,7 +89,6 @@ function createFunctionWrapper<T extends AnyFunction>(
 
   const initSpan = (span: Span): void => {
     span.setAttribute("netra.span.type", asType);
-    SessionManager.registerSpan(spanName, span);
   };
 
   const recordError = (span: Span, e: any) => {
@@ -101,10 +100,7 @@ function createFunctionWrapper<T extends AnyFunction>(
     span.recordException(e);
   };
 
-  const cleanup = (span: Span) => {
-    span.end();
-    SessionManager.unregisterSpan(spanName, span);
-  };
+  const cleanup = (span: Span) => span.end();
 
   const wrapperFn = isAsync
     ? async function (this: any, ...args: any[]) {
