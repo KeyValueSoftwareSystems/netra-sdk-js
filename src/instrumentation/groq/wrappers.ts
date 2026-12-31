@@ -6,10 +6,13 @@ import {
   defineHidden,
   modelAsDict,
   isPromise,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
+  isValidChoiceIndex,
 } from "../utils";
 import {
   isAsyncIterable,
+  ResponseEnd,
   wrapPromise,
   wrapResponse,
 } from "../../utils/response-handler";
@@ -68,7 +71,8 @@ function groqWrapper(
             withContext: (fn) => fn(),
             onChunk: (chunk) => collector.processChunk(chunk),
             onError: (error) => recordSpanError(span, error),
-            finalize: (status) => collector.finish(status),
+            isComplete: () => collector.isComplete(),
+            finalize: (end) => collector.finish(end),
           }, { deriveAPIPromise: true });
         } else {
           return new StreamingWrapper(span, response, startTime, kwargs);
@@ -214,6 +218,7 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
     if (Array.isArray(chunkChoices)) {
       chunkChoices.forEach((choice: any) => {
         const index = Number(choice.index || 0);
+        if (!isValidChoiceIndex(index)) return;
         this.ensureChoice(index);
 
         const delta = choice.delta || {};
@@ -249,7 +254,11 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
       this.completeResponse.usage = chunkDict.response.usage || {};
     }
 
-    this.span.addEvent("llm.content.completion.chunk");
+    // Per-chunk events only in debug mode, as for Anthropic and google-genai:
+    // past the event limit each one still allocates and shifts (JS-PERF-014).
+    if (NetraLogger.isDebugMode()) {
+      this.span.addEvent("llm.content.completion.chunk");
+    }
   }
 
   private ensureChoice(index: number): void {
@@ -304,6 +313,7 @@ class AsyncStreamCollector {
     if (Array.isArray(chunkChoices)) {
       chunkChoices.forEach((choice: any) => {
         const index = Number(choice.index || 0);
+        if (!isValidChoiceIndex(index)) return;
         this.ensureChoice(index);
         const delta = (choice.delta || {}) as Record<string, unknown>;
         if (typeof delta === "object" && (delta.content || delta.tool_calls)) {
@@ -350,7 +360,11 @@ class AsyncStreamCollector {
         this.completeResponse.usage = usage;
       });
     }
-    this.span.addEvent("llm.content.completion.chunk");
+    // Per-chunk events only in debug mode, as for Anthropic and google-genai:
+    // past the event limit each one still allocates and shifts (JS-PERF-014).
+    if (NetraLogger.isDebugMode()) {
+      this.span.addEvent("llm.content.completion.chunk");
+    }
   }
 
   private ensureChoice(index: number): void {
@@ -363,13 +377,16 @@ class AsyncStreamCollector {
     }
   }
 
-  finish(status: "ok" | "error"): void {
+  isComplete(): boolean {
+    return (this.completeResponse.choices as Array<Record<string, unknown>>).some((choice) => choice.finish_reason);
+  }
+
+  finish(end: ResponseEnd): void {
     const endTime = Date.now();
     const duration = (endTime - this.startTime) / 1000;
     setResponseAttributes(this.span, this.completeResponse);
     this.span.setAttribute("llm.response.duration", duration);
-    // On error, the status and exception were already recorded by onError.
-    if (status === "ok") this.span.setStatus({ code: SpanStatusCode.OK });
+    recordResponseEnd(this.span, end);
     this.span.end();
   }
 }

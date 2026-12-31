@@ -9,6 +9,7 @@ import type { ChainValues } from "@langchain/core/utils/types";
 import {
   Span,
   SpanKind,
+  SpanStatusCode,
   Tracer,
   context,
   trace,
@@ -22,6 +23,7 @@ import { wrapAsyncIterable } from "../../utils/response-handler";
 import {
   setResponseAttributes as setBaseResponseAttributes,
   isTraceContentEnabled,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
 } from "../utils";
 
@@ -529,12 +531,15 @@ export class LanggraphWrapper {
       onChunk: (chunk) => {
         if (traceContent) output = { ...output, ...(chunk ?? {}) };
       },
-      onError: (error) => span.recordException(error as Error),
-      finalize: (status) => {
+      onError: (error) => {
+        span.recordException(error as Error);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: error instanceof Error ? error.message : String(error) });
+      },
+      signal: config?.signal,
+      finalize: (end) => {
         try {
-          if (status === "ok" && traceContent) {
-            setGraphOutputAttributes(span, output);
-          }
+          recordResponseEnd(span, end);
+          if (traceContent) setGraphOutputAttributes(span, output);
         } finally {
           span.end();
         }

@@ -4,11 +4,11 @@
 
 import { context, trace, Span, SpanStatusCode } from "@opentelemetry/api";
 import { Config } from "./config";
-import { isTraceContentEnabled } from "./instrumentation/utils";
+import { CANCELLED_ATTRIBUTE, isTraceContentEnabled } from "./instrumentation/utils";
 import { NetraLogger } from "./netraLogger";
-import { SessionManager } from "./session-manager";
+import { captureEntityScope, runWithEntity } from "./session-manager";
 import { SpanType, DecoratorOptions } from "./types";
-import { wrapResponse } from "./utils/response-handler";
+import { ResponseEnd, wrapResponse } from "./utils/response-handler";
 import { safeStringify } from "./utils/serialization";
 
 type AnyFunction = (...args: any[]) => any;
@@ -82,7 +82,6 @@ function createFunctionWrapper<T extends AnyFunction>(
 
   const initSpan = (span: Span): void => {
     span.setAttribute("netra.span.type", asType);
-    SessionManager.registerSpan(spanName, span);
   };
 
   const recordError = (span: Span, e: any) => {
@@ -94,56 +93,59 @@ function createFunctionWrapper<T extends AnyFunction>(
     span.recordException(e);
   };
 
-  const cleanup = (span: Span) => {
+  const cleanup = (span: Span, end?: ResponseEnd) => {
+    if (end === "cancelled") span.setAttribute(CANCELLED_ATTRIBUTE, true);
     span.end();
-    SessionManager.unregisterSpan(spanName, span);
-    SessionManager.popEntity(entityType);
   };
 
   const wrapperFn = isAsync
     ? async function (this: any, ...args: any[]) {
-        SessionManager.pushEntity(entityType, spanName);
         const tracer = trace.getTracer(moduleName);
-        return tracer.startActiveSpan(spanName, async (span) => {
+        // Each call gets its own entity scope, so concurrent calls cannot see
+        // or pop each other's workflow/agent/task names (JS-SEC-018).
+        return runWithEntity(entityType, spanName, () => tracer.startActiveSpan(spanName, async (span) => {
           try {
             initSpan(span);
             addInputAttributes(span, args, entityType);
             const result = await (func as AsyncFunction).call(this, ...args);
             const spanCtx = trace.setSpan(context.active(), span);
+            // The body of a generator runs only when it is read, outside this call.
+            const inEntityScope = captureEntityScope();
             return wrapResponse(result, {
-              withContext: (fn) => context.with(spanCtx, fn),
+              withContext: (fn) => inEntityScope(() => context.with(spanCtx, fn)),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
-              finalize: () => cleanup(span),
+              finalize: (end) => cleanup(span, end),
             });
           } catch (e: any) {
             recordError(span, e);
             cleanup(span);
             throw e;
           }
-        });
+        }));
       }
     : function (this: any, ...args: any[]) {
-        SessionManager.pushEntity(entityType, spanName);
         const tracer = trace.getTracer(moduleName);
-        return tracer.startActiveSpan(spanName, (span) => {
+        return runWithEntity(entityType, spanName, () => tracer.startActiveSpan(spanName, (span) => {
           try {
             initSpan(span);
             addInputAttributes(span, args, entityType);
             const result = (func as AnyFunction).call(this, ...args);
             const spanCtx = trace.setSpan(context.active(), span);
+            // The body of a generator runs only when it is read, outside this call.
+            const inEntityScope = captureEntityScope();
             return wrapResponse(result, {
-              withContext: (fn) => context.with(spanCtx, fn),
+              withContext: (fn) => inEntityScope(() => context.with(spanCtx, fn)),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
-              finalize: () => cleanup(span),
+              finalize: (end) => cleanup(span, end),
             });
           } catch (e: any) {
             recordError(span, e);
             cleanup(span);
             throw e;
           }
-        });
+        }));
       };
   return wrapperFn as T;
 }

@@ -15,6 +15,8 @@ import { Netra, NetraInstruments } from "./index";
 beforeAll(async () => {
   vi.stubEnv("NETRA_OTLP_ENDPOINT", "http://netra.invalid/telemetry");
   vi.stubEnv("OTEL_NODE_EXCLUDED_URLS", "token=skip-me");
+  // SQL parameter values are recorded only on request.
+  vi.stubEnv("NETRA_TRACE_DB_PARAMETERS", "true");
   await Netra.init({
     appName: "content-test",
     disableBatch: true,

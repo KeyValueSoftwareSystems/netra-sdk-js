@@ -8,13 +8,14 @@ import {
   Tracer,
 } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
-import { wrapResponse } from "../../utils/response-handler";
+import { isAbortError, keepAlive, onceDropped, ResponseEnd, wrapResponse } from "../../utils/response-handler";
 import { safeStringify } from "../../utils/serialization";
 import { SpanAttributes } from "../span-attributes";
 import {
   defineHidden,
   isTraceContentEnabled,
   modelAsDict,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
 } from "../utils";
 import { AnthropicRequestType, SPAN_NAMES } from "./types";
@@ -196,9 +197,11 @@ class MessageStreamWrapper {
             return function (event: string, listener: Function) {
               const wrappedListener = (...args: any[]) => {
                 try {
-                  target.span.addEvent(`messagestream.event.${event}`, {
-                    "event.type": event,
-                  });
+                  if (NetraLogger.isDebugMode()) {
+                    target.span.addEvent(`messagestream.event.${event}`, {
+                      "event.type": event,
+                    });
+                  }
                   if (TRACKED_STREAM_EVENTS.has(event) && args[0]) {
                     target.processEventData(event, args[0]);
                   }
@@ -263,12 +266,12 @@ class MessageStreamWrapper {
                 } else {
                   target.flushCurrentText();
                 }
-                target.finalizeSpanOnce(SpanStatusCode.OK);
+                target.finalizeSpanOnce("ok");
               }
 
               return result;
             } catch (error) {
-              target.finalizeSpanOnce(SpanStatusCode.ERROR);
+              target.failSpan(error);
               throw error;
             }
           };
@@ -287,22 +290,12 @@ class MessageStreamWrapper {
       if (typeof this.messageStream?.on !== "function") return;
 
       this.messageStream.on("end", () => {
-        if (!this.completionPending) {
-          this.finalizeSpanOnce(SpanStatusCode.OK);
-        }
+        // An abort ends the stream too. Listening to "abort" itself would hide
+        // the unhandled rejection the SDK raises for an app that ignores it.
+        if (this.messageStream.aborted) this.stopSpan();
+        else if (!this.completionPending) this.finalizeSpanOnce("ok");
       });
-      this.messageStream.on("error", (err: any) => {
-        if (err && !this.spanFinalized) {
-          this.span.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: err instanceof Error ? err.message : String(err),
-          });
-          this.span.recordException(
-            err instanceof Error ? err : new Error(String(err)),
-          );
-        }
-        this.finalizeSpanOnce(SpanStatusCode.ERROR);
-      });
+      this.messageStream.on("error", (err: unknown) => this.failSpan(err));
     } catch (e) {
       NetraLogger.error(
         "netra.instrumentation.anthropic: safety net listener registration failed",
@@ -316,21 +309,19 @@ class MessageStreamWrapper {
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<unknown> {
-    let errorOccurred = false;
     try {
       for await (const chunk of this.messageStream) {
         processStreamChunk(this.completeResponse, chunk, this.span);
         yield chunk;
       }
+      this.finalizeSpanOnce("ok");
     } catch (err) {
-      errorOccurred = true;
       NetraLogger.error("netra.instrumentation.anthropic: Stream error", err);
-      this.finalizeSpanOnce(SpanStatusCode.ERROR);
+      this.failSpan(err);
       throw err;
     } finally {
-      if (!errorOccurred) {
-        this.finalizeSpanOnce(SpanStatusCode.OK);
-      }
+      // Reached first when the app breaks out of the loop.
+      this.stopSpan();
     }
   }
 
@@ -387,13 +378,42 @@ class MessageStreamWrapper {
       if (message.stop_reason)
         this.completeResponse.stop_reason = message.stop_reason;
     }
-    this.finalizeSpanOnce(SpanStatusCode.OK);
+    this.finalizeSpanOnce("ok");
   }
 
-  private finalizeSpanOnce(code: SpanStatusCode): void {
+  /** The app stopped reading. */
+  private stopSpan(): void {
+    this.fillFromSnapshot();
+    this.finalizeSpanOnce(this.completeResponse.stop_reason ? "ok" : "cancelled");
+  }
+
+  private failSpan(error: unknown): void {
+    if (this.spanFinalized) return;
+    if (isAbortError(error) || this.messageStream.aborted) return this.stopSpan();
+    this.span.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    this.span.recordException(error instanceof Error ? error : new Error(String(error)));
+    this.finalizeSpanOnce("error");
+  }
+
+  private finalizeSpanOnce(end: ResponseEnd): void {
     if (this.spanFinalized) return;
     this.spanFinalized = true;
-    finalizeStreamSpan(this.span, this.completeResponse, this.startTime, code);
+    this.fillFromSnapshot();
+    finalizeStreamSpan(this.span, this.completeResponse, this.startTime, end);
+  }
+
+  /** What the SDK has received so far, for an app that did not read the events itself. */
+  private fillFromSnapshot(): void {
+    if (this.completeResponse.content?.length) return;
+    const received = this.messageStream.receivedMessages as unknown[] | undefined;
+    const message = received?.[received.length - 1] ?? this.messageStream.currentMessage;
+    if (!message) return;
+    for (const key of ["model", "content", "usage", "stop_reason"]) {
+      this.completeResponse[key] = message[key];
+    }
   }
 }
 
@@ -469,23 +489,17 @@ function anthropicWrapper(
                     (endTime - startTime) / 1000,
                   );
                 },
-                finalize: (status) => {
+                isComplete: () => completeResponse.stop_reason !== undefined,
+                finalize: (end) => {
                   const hasStreamData =
                     completeResponse.content?.length ||
                     completeResponse.model ||
                     completeResponse.usage?.input_tokens !== undefined ||
                     completeResponse.usage?.output_tokens !== undefined;
-                  if (status === "ok" && hasStreamData) {
-                    finalizeStreamSpan(
-                      span,
-                      completeResponse,
-                      startTime,
-                      SpanStatusCode.OK,
-                    );
+                  if (hasStreamData) {
+                    finalizeStreamSpan(span, completeResponse, startTime, end);
                   } else {
-                    if (status === "ok") {
-                      span.setStatus({ code: SpanStatusCode.OK });
-                    }
+                    recordResponseEnd(span, end);
                     span.end();
                   }
                 },
@@ -616,14 +630,14 @@ function toolRunnerWrapper(
       );
 
       let spanEnded = false;
-      const endSpanOnce = (code: SpanStatusCode, error?: Error) => {
+      const endSpanOnce = (end: ResponseEnd, error?: Error) => {
         if (spanEnded) return;
         spanEnded = true;
-        if (error) {
-          span.setStatus({ code, message: error.message });
+        if (error && !isAbortError(error)) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
           span.recordException(error);
         } else {
-          span.setStatus({ code });
+          recordResponseEnd(span, error ? "cancelled" : end);
         }
         span.end();
       };
@@ -645,16 +659,16 @@ function toolRunnerWrapper(
         );
 
         if (runner == null) {
-          endSpanOnce(SpanStatusCode.OK);
+          endSpanOnce("ok");
           return runner;
         }
 
-        return new Proxy(runner, {
+        const observed = new Proxy(runner, {
           get(target: any, prop: string | symbol, receiver: any) {
             if (prop === Symbol.asyncIterator) {
               return function () {
                 const originalIterator = target[Symbol.asyncIterator]();
-                return {
+                const iterator = {
                   [Symbol.asyncIterator]() {
                     return this;
                   },
@@ -663,10 +677,10 @@ function toolRunnerWrapper(
                       const result = await context.with(spanContext, () =>
                         originalIterator.next(),
                       );
-                      if (result.done) endSpanOnce(SpanStatusCode.OK);
+                      if (result.done) endSpanOnce("ok");
                       return result;
                     } catch (error) {
-                      endSpanOnce(SpanStatusCode.ERROR, error as Error);
+                      endSpanOnce("error", error as Error);
                       throw error;
                     }
                   },
@@ -680,7 +694,7 @@ function toolRunnerWrapper(
                       });
                       return result;
                     } finally {
-                      endSpanOnce(SpanStatusCode.OK);
+                      endSpanOnce("cancelled");
                     }
                   },
                   async throw(error?: any) {
@@ -690,22 +704,43 @@ function toolRunnerWrapper(
                       try {
                         const result = await originalIterator.throw(error);
                         if (result.done) {
-                          endSpanOnce(SpanStatusCode.ERROR, err);
+                          endSpanOnce("error", err);
                         }
                         return result;
                       } catch (e) {
                         endSpanOnce(
-                          SpanStatusCode.ERROR,
+                          "error",
                           e instanceof Error ? e : new Error(String(e)),
                         );
                         throw e;
                       }
                     }
-                    endSpanOnce(SpanStatusCode.ERROR, err);
+                    endSpanOnce("error", err);
                     throw error;
                   },
                 };
+                // A loop holds only the iterator, and must not let the runner be dropped.
+                keepAlive(iterator, receiver);
+                return iterator;
               };
+            }
+
+            // Both resolve when the run is over. The pending promise keeps the runner from counting as dropped.
+            if ((prop === "runUntilDone" || prop === "done") && typeof target[prop] === "function") {
+              return (...args: unknown[]) =>
+                keepAlive(
+                  target[prop](...args).then(
+                    (message: unknown) => {
+                      endSpanOnce("ok");
+                      return message;
+                    },
+                    (error: unknown) => {
+                      endSpanOnce("error", error instanceof Error ? error : new Error(String(error)));
+                      throw error;
+                    },
+                  ),
+                  receiver,
+                );
             }
 
             if (prop === "then" || prop === "catch" || prop === "finally") {
@@ -717,21 +752,22 @@ function toolRunnerWrapper(
                   onFulfilled?: Function,
                   onRejected?: Function,
                 ) {
-                  return originalMethod.call(
+                  const result = originalMethod.call(
                     target,
                     (v: any) => {
-                      endSpanOnce(SpanStatusCode.OK);
+                      endSpanOnce("ok");
                       return onFulfilled ? onFulfilled(v) : v;
                     },
                     (e: any) => {
                       endSpanOnce(
-                        SpanStatusCode.ERROR,
+                        "error",
                         e instanceof Error ? e : new Error(String(e)),
                       );
                       if (onRejected) return onRejected(e);
                       throw e;
                     },
                   );
+                  return keepAlive(result, receiver);
                 };
               }
               if (prop === "catch") {
@@ -760,9 +796,11 @@ function toolRunnerWrapper(
             return value;
           },
         });
+        onceDropped(observed, () => endSpanOnce("cancelled"));
+        return observed;
       } catch (error) {
         endSpanOnce(
-          SpanStatusCode.ERROR,
+          "error",
           error instanceof Error ? error : new Error(String(error)),
         );
         throw error;

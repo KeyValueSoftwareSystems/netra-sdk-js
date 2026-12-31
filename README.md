@@ -226,7 +226,7 @@ If calls go through a proxy and your app sends the whole URL to the proxy itself
 
 Set both, or the session breaks at the second service. Values that the receiving service sets itself win over the caller's. The Python SDK uses the same variables, so Python and TypeScript services can share a session.
 
-If your app registers its own OpenTelemetry propagator, do it before loading Netra. Netra then wraps it and keeps its headers working. The wrapped propagator must support the `baggage` header to share a session.
+If your app registers its own OpenTelemetry propagator, do it before `Netra.init()`. Netra then wraps it and keeps its headers working. The wrapped propagator must support the `baggage` header to share a session.
 
 ## 🔒 Turning content tracing off
 
@@ -350,6 +350,25 @@ const shortLived = await Netra.models.getModelPricing({
 
 > **Note**: Cached pricing may be stale for up to the TTL after dashboard edits. Use `useCache: false` when you need the latest values immediately. `Netra.shutdown()` clears in-memory caches.
 
+## 🎭 Simulations
+
+`Netra.simulation.runSimulation()` plays the scenarios of a dataset against your agent. A conversation that has not stopped after `maxTurns` turns (default: 50) fails:
+
+```typescript
+const result = await Netra.simulation.runSimulation({
+  name: "Refund flow",
+  datasetId: "dataset-id",
+  task: new MyAgentTask(), // extends BaseTask
+  maxTurns: 100,
+});
+```
+
+A lower turn limit set in the scenario still applies.
+
+Attachments are downloaded only over `https` and from public addresses. To allow a host that uses `http` or a private address, list it in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+
+Simulation calls and downloads use the proxy in `HTTP_PROXY` and `HTTPS_PROXY`, but not the settings of your app's global `axios`. A name that local DNS can't resolve is passed to the proxy, which resolves it. If the proxy resolves a name to a different address than local DNS does, the SDK can't check that address, so block internal addresses in the proxy as well.
+
 ## 🔧 Environment Variables
 
 You can configure the SDK using environment variables:
@@ -357,12 +376,51 @@ You can configure the SDK using environment variables:
 | Variable | Description |
 |----------|-------------|
 | `NETRA_OTLP_ENDPOINT` | Netra endpoint: `https://api.getnetra.ai/telemetry` (US) or `https://api.eu.getnetra.ai/telemetry` (EU). Required to send traces to Netra; falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, and if neither is set, spans are printed to the console |
-| `NETRA_API_KEY` | API Key for Netra Platform |
+| `NETRA_API_KEY` | API Key for Netra Platform. Sent to the endpoint in `NETRA_OTLP_ENDPOINT`. An endpoint that comes only from `OTEL_EXPORTER_OTLP_ENDPOINT` gets it only if it is a Netra host (`getnetra.ai` or a subdomain) |
 | `NETRA_APP_NAME` | Name of your application |
 | `NETRA_ENV` | Environment (e.g., prod, dev) |
 | `NETRA_TRACE_CONTENT` | Record prompts, replies, SQL and other content (default: true). See [Turning content tracing off](#-turning-content-tracing-off) |
 | `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Your internal hosts that should receive the user, session and tenant (default: none) |
 | `NETRA_TRUST_INBOUND_BAGGAGE` | Use the user, session and tenant sent by your other services (default: false) |
+| `NETRA_TRACE_DB_PARAMETERS` | Record database query parameter values on TypeORM spans (default: false). Takes effect only while content capture is on; otherwise only the parameter count is recorded |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Time limit in ms for sending one batch of spans, retries included (default: 10000; falls back to `OTEL_EXPORTER_OTLP_TIMEOUT`) |
+| `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` | Comma-separated hosts from which simulation attachments may be downloaded over `http` or from a private address. Each entry is a hostname or IP address, without scheme or port. Subdomains are included (default: empty) |
+| `NETRA_SIMULATION_MAX_FILE_BYTES` | Largest simulation attachment, in bytes (default: 52428800, which is 50 MiB) |
+| `NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT` | Time limit for downloading one simulation attachment, in seconds (default: 30) |
+| `NETRA_SIMULATION_TIMEOUT` | Time limit for one simulation API call, in seconds (default: 10) |
+| `NETRA_EVALUATION_TIMEOUT` | Time limit for one evaluation API call, in seconds (default: 10, and 60 for `getDataset`) |
+
+## 🔭 Apps With Their Own OpenTelemetry Setup
+
+If your app registers its own `TracerProvider` before `Netra.init()`, Netra uses it: it adds its span processors, and then its exporter, so your spans also go to Netra. Remove any exporter you added yourself to send them there.
+
+- **Your own spans change.** They get Netra's attributes, content rules and scrubbing, in your app's other exporters as well.
+- **Your resource and sampler stay.** `appName` and `resourceAttributes` have no effect.
+- **Shutdown.** `Netra.shutdown()` flushes the provider and does not shut it down.
+- **Unsupported providers.** If Netra can't add span processors to the provider, it prints a warning and receives no spans.
+
+## 🧹 Scrubbing
+
+`Netra.init({ enableScrubbing: true })` replaces emails, phone and card numbers, keys and similar values with `[SCRUBBED]`, in attributes, events, status messages and span names. It also hides every value whose name says that it is secret, such as `stripe_key`, `accessToken` or `db.password`, and each item of a list under such a name. An ordinary list called `keys` is hidden too. Token counts such as `max_tokens` are kept.
+
+An object under a secret name is scrubbed by its own keys: in `{"password": {"value": "abc"}}`, `abc` stays visible.
+
+## 🔒 Security Notes
+
+**Pin patched OpenTelemetry packages in your app.** `@traceloop/node-server-sdk` (a dependency of this SDK) still depends on `@opentelemetry/sdk-node` 0.203, which brings in OpenTelemetry packages with published advisories. npm does not apply a library's own `overrides` to your install, so add them to your application's `package.json`:
+
+```json
+{
+  "overrides": {
+    "@opentelemetry/sdk-node": "^0.222.0",
+    "@opentelemetry/core": "^2.11.0",
+    "@opentelemetry/propagator-jaeger": "^2.11.0",
+    "@opentelemetry/exporter-prometheus": "^0.222.0"
+  }
+}
+```
+
+**OpenAI Agents native tracing.** By default (`netra-strict`), Netra replaces the Agents SDK's trace processors so traces are not also sent to OpenAI. Processors your app adds with `addTraceProcessor()` before `Netra.init()` are replaced too; add them after `Netra.init()`, or set `NATIVE_TRACING_MODE=netra` or `both` to keep them.
 
 ## 🤝 License
 

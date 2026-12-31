@@ -7,14 +7,18 @@ import {
   context,
   trace,
 } from "@opentelemetry/api";
+import { NetraLogger } from "../../netraLogger";
 import {
   defineHidden,
   isPromise,
   modelAsDict,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
+  isValidChoiceIndex,
 } from "../utils";
 import {
   isAsyncIterable,
+  ResponseEnd,
   wrapPromise,
   wrapResponse,
 } from "../../utils/response-handler";
@@ -73,6 +77,10 @@ function finalizeSpanSuccess(
 
 abstract class BaseStreamHandler {
   protected completeResponse: StreamResponse = { choices: [], model: "" };
+  /** Text of the Responses API so far, by output item and part. Its final response has all of it again. */
+  private readonly responseTexts = new Map<string, string>();
+  /** The Responses API sends its final response in the last chunk. */
+  protected isResponseComplete = false;
   // Assigned via defineHidden in constructor (non-enumerable to avoid circular JSON)
   protected span!: Span;
   protected startTime!: number;
@@ -103,6 +111,7 @@ abstract class BaseStreamHandler {
     if (Array.isArray(chunkChoices)) {
       for (const choice of chunkChoices as Array<Record<string, unknown>>) {
         const index = Number(choice.index ?? 0);
+        if (!isValidChoiceIndex(index)) continue;
         this.ensureChoice(index);
         const delta = (choice.delta ?? {}) as Record<string, unknown>;
         if (delta.content || delta.tool_calls || delta.refusal) {
@@ -130,6 +139,11 @@ abstract class BaseStreamHandler {
       this.completeResponse.usage = chunkDict.usage;
     }
 
+    if (chunkDict.type === "response.output_text.delta" || chunkDict.type === "response.refusal.delta") {
+      const part = `${chunkDict.output_index}:${chunkDict.content_index}`;
+      this.responseTexts.set(part, (this.responseTexts.get(part) ?? "") + String(chunkDict.delta ?? ""));
+    }
+
     // Responses API: final response object arrives in a chunk. An incomplete response
     // (e.g. cut at max_output_tokens) still carries the output produced so far.
     const responseChunk = chunkDict.response as
@@ -145,6 +159,7 @@ abstract class BaseStreamHandler {
       responseChunk?.status === "completed" ||
       responseChunk?.status === "incomplete"
     ) {
+      this.isResponseComplete = true;
       const outputs = (responseChunk.output ?? []) as Array<
         Record<string, unknown>
       >;
@@ -183,7 +198,18 @@ abstract class BaseStreamHandler {
       }
     }
 
-    this.span.addEvent("llm.content.completion.chunk");
+    // Per-chunk events only in debug mode, as for Anthropic and google-genai:
+    // past the event limit each one still allocates and shifts (JS-PERF-014).
+    if (NetraLogger.isDebugMode()) {
+      this.span.addEvent("llm.content.completion.chunk");
+    }
+  }
+
+  /** Records the text of a Responses API stream that ended before its final response. */
+  protected addPartialResponse(): void {
+    for (const content of this.responseTexts.values()) {
+      this.completeResponse.choices.push({ message: { role: "assistant", content } });
+    }
   }
 
   protected ensureChoice(index: number): void {
@@ -276,16 +302,19 @@ class AsyncStreamCollector extends BaseStreamHandler {
     this.processChunk(chunk);
   }
 
-  finish(status: "ok" | "error"): void {
-    if (status === "ok") {
-      this.finalizeSpan(SpanStatusCode.OK);
-      return;
-    }
-    // The error status and exception were already recorded by onError.
+  /** Whether the reply has ended: a choice has its finish reason, or the final response has arrived. */
+  isComplete(): boolean {
+    return this.isResponseComplete || this.completeResponse.choices.some((choice) => choice.finish_reason);
+  }
+
+  finish(end: ResponseEnd): void {
+    if (!this.isResponseComplete) this.addPartialResponse();
+    setResponseAttributes(this.span, this.completeResponse as Record<string, unknown>);
     this.span.setAttribute(
       "llm.response.duration",
       (Date.now() - this.startTime) / 1000,
     );
+    recordResponseEnd(this.span, end);
     this.span.end();
   }
 }
@@ -309,7 +338,8 @@ function executeStreaming(
         withContext: (fn) => context.with(spanContext, fn),
         onChunk: (chunk) => collector.collect(chunk),
         onError: (error) => recordSpanError(span, error),
-        finalize: (status) => collector.finish(status),
+        isComplete: () => collector.isComplete(),
+        finalize: (end) => collector.finish(end),
       }, { deriveAPIPromise: true });
     }
 

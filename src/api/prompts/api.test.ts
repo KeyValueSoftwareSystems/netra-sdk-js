@@ -150,4 +150,62 @@ describe("Prompts.getPrompt caching", () => {
 
     expect(getPromptVersion).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps names and labels that contain ':' apart", async () => {
+    getPromptVersion.mockImplementation(async (name: string, label: string) => ({ data: { name, label } }));
+
+    const first = await prompts.getPrompt({ name: "a:b", label: "c", useCache: true });
+    const second = await prompts.getPrompt({ name: "a", label: "b:c", useCache: true });
+
+    expect(first).toEqual({ name: "a:b", label: "c" });
+    expect(second).toEqual({ name: "a", label: "b:c" });
+  });
+
+  it("shares one request between 10 concurrent misses and gives each its own copy", async () => {
+    getPromptVersion.mockResolvedValue({ data: { messages: [] } });
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => prompts.getPrompt({ name: "my-prompt", useCache: true })),
+    );
+
+    expect(getPromptVersion).toHaveBeenCalledTimes(1);
+    results.forEach((result, i) => result!.messages.push(i));
+    results.forEach((result, i) => expect(result).toEqual({ messages: [i] }));
+    expect(await prompts.getPrompt({ name: "my-prompt", useCache: true })).toEqual({ messages: [] });
+  });
+
+  it("gives each waiting caller its own copy, even if one changes it at once", async () => {
+    getPromptVersion.mockResolvedValue({ data: { messages: [] } });
+    const change = async (i: number) => {
+      const prompt = await prompts.getPrompt({ name: "my-prompt", useCache: true });
+      prompt!.messages.push(i);
+      return prompt;
+    };
+
+    expect(await Promise.all([0, 1, 2].map(change))).toEqual([0, 1, 2].map((i) => ({ messages: [i] })));
+  });
+
+  it("asks again after a shared request failed", async () => {
+    getPromptVersion.mockResolvedValueOnce(null).mockResolvedValueOnce({ data: { template: "v1" } });
+
+    const failed = await Promise.all([1, 2].map(() => prompts.getPrompt({ name: "my-prompt", useCache: true })));
+
+    expect(failed).toEqual([null, null]);
+    expect(await prompts.getPrompt({ name: "my-prompt", useCache: true })).toEqual({ template: "v1" });
+    expect(getPromptVersion).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cache a response that arrives after clearCache", async () => {
+    let respond: (value: unknown) => void = () => {};
+    getPromptVersion
+      .mockReturnValueOnce(new Promise((resolve) => (respond = resolve)))
+      .mockResolvedValueOnce({ data: { template: "v2" } });
+
+    const beforeClear = prompts.getPrompt({ name: "my-prompt", useCache: true });
+    prompts.clearCache();
+    respond({ data: { template: "v1" } });
+
+    expect(await beforeClear).toEqual({ template: "v1" });
+    expect(await prompts.getPrompt({ name: "my-prompt", useCache: true })).toEqual({ template: "v2" });
+  });
 });

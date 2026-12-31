@@ -3,11 +3,55 @@
  */
 
 import { isIPv6 } from "node:net";
+import { setTraceContentEnabled } from "./instrumentation/utils";
 import { NetraLogger } from "./netraLogger";
 import { SDK_VERSION } from "./version";
 
 // The only header the Netra backend's API-key guard reads. Lowercase, for case-insensitive matching.
 const NETRA_API_KEY_HEADER = "x-api-key";
+const NETRA_HOST_SUFFIX = "getnetra.ai";
+
+/** The characters HTTP allows in a header name and in a header value (tabs included). */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+export function hasHeader(headers: Record<string, string>, name: string): boolean {
+  return Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+}
+
+/**
+ * The endpoint as a URL, or undefined when it is not a valid http or https URL.
+ * The original error is not kept: Node puts the whole endpoint in it, which can
+ * hold a password.
+ */
+export function parseEndpoint(endpoint: string | undefined): URL | undefined {
+  try {
+    const url = new URL(String(endpoint));
+    // Without a scheme, "user:password@host" parses as the scheme "user:" and a path.
+    return url.protocol === "http:" || url.protocol === "https:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when `endpoint` is a Netra-hosted URL (`getnetra.ai` or a subdomain).
+ * Decided on the parsed hostname: a substring test on the whole URL would
+ * also match `https://collector.example/getnetra` (JS-SEC-006).
+ */
+export function isNetraHost(endpoint: string | undefined): boolean {
+  const host = parseEndpoint(endpoint)?.hostname.toLowerCase();
+  return host !== undefined && (host === NETRA_HOST_SUFFIX || host.endsWith(`.${NETRA_HOST_SUFFIX}`));
+}
+
+/** decodeURIComponent that returns the input unchanged on malformed escapes (JS-PERF-008). */
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 export interface NetraConfig {
   appName?: string;
@@ -166,6 +210,8 @@ export class Config {
 
   appName: string;
   otlpEndpoint?: string;
+  /** Which variable `otlpEndpoint` came from. */
+  otlpEndpointSource?: "NETRA_OTLP_ENDPOINT" | "OTEL_EXPORTER_OTLP_ENDPOINT";
   apiKey?: string;
   headers: Record<string, string>;
   disableBatch: boolean;
@@ -181,7 +227,7 @@ export class Config {
   constructor(config: NetraConfig = {}) {
     this.appName = this._getAppName(config.appName);
     this.otlpEndpoint = this._getOtlpEndpoint();
-    this.apiKey = process.env.NETRA_API_KEY;
+    this.apiKey = this._getApiKey();
     this.headers = this._parseHeaders(config.headers);
     this.disableBatch = this._getBoolConfig(
       config.disableBatch,
@@ -217,7 +263,10 @@ export class Config {
 
     this._validateApiKey();
     this._setupAuthentication();
-    this._setTraceContentEnv();
+    // Kept in-process, not in TRACELOOP_TRACE_CONTENT: overwriting that shared
+    // env var changed other tracing tools' behaviour and leaked into child
+    // processes (JS-SEC-007).
+    setTraceContentEnabled(this.traceContent);
   }
 
   private _getAppName(appName?: string): string {
@@ -231,9 +280,47 @@ export class Config {
   }
 
   private _getOtlpEndpoint(): string | undefined {
-    return (
-      process.env.NETRA_OTLP_ENDPOINT || process.env.OTEL_EXPORTER_OTLP_ENDPOINT
-    );
+    if (process.env.NETRA_OTLP_ENDPOINT) {
+      this.otlpEndpointSource = "NETRA_OTLP_ENDPOINT";
+      return process.env.NETRA_OTLP_ENDPOINT;
+    }
+    if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
+      this.otlpEndpointSource = "OTEL_EXPORTER_OTLP_ENDPOINT";
+      return process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    }
+    return undefined;
+  }
+
+  /**
+   * NETRA_API_KEY, unless the endpoint only came from the generic
+   * OTEL_EXPORTER_OTLP_ENDPOINT and is not a Netra host. That variable usually
+   * points at another vendor or a shared collector, which must not receive a
+   * working Netra key (JS-SEC-006). An explicit NETRA_OTLP_ENDPOINT, including
+   * a self-hosted Netra, keeps receiving it.
+   */
+  private _getApiKey(): string | undefined {
+    const key = process.env.NETRA_API_KEY?.trim();
+    if (!key) return undefined;
+    if (!HEADER_VALUE.test(key)) {
+      NetraLogger.notice(
+        "error",
+        "NETRA_API_KEY contains a line break or another character that can't be sent, so it is not used. Fix: copy the key again from the Netra dashboard.",
+      );
+      return undefined;
+    }
+    if (this.otlpEndpointSource === "OTEL_EXPORTER_OTLP_ENDPOINT" && !isNetraHost(this.otlpEndpoint)) {
+      const host = parseEndpoint(this.otlpEndpoint)?.host;
+      // An invalid endpoint has its own message, when tracing starts.
+      if (host) {
+        NetraLogger.notice(
+          "warn",
+          `NETRA_API_KEY is not sent to ${host}, because that endpoint comes from OTEL_EXPORTER_OTLP_ENDPOINT and is not a getnetra.ai host. ` +
+            "If it is a self-hosted Netra, traces and API calls will be rejected. Fix: set NETRA_OTLP_ENDPOINT to your Netra endpoint.",
+        );
+      }
+      return undefined;
+    }
+    return key;
   }
 
   private _parseHeaders(
@@ -251,19 +338,44 @@ export class Config {
       return this._parseEnvHeaders(headers);
     }
 
-    return headers;
+    return this._cleanHeaders(Object.entries(headers));
+  }
+
+  /**
+   * Header names and values without surrounding whitespace. One bad header makes
+   * Node refuse every request, so a header that can't be sent is dropped. Always a
+   * new object: the authentication headers are added to it, and must not be
+   * written into the one the application passed in (JS-SEC-022).
+   */
+  private _cleanHeaders(entries: Array<[string, unknown]>): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const [rawName, rawValue] of entries) {
+      const name = rawName.trim();
+      const value = String(rawValue ?? "").trim();
+      if (HEADER_NAME.test(name) && HEADER_VALUE.test(value)) {
+        result[name] = value;
+        continue;
+      }
+      // Only what can be a header name: with "Authorization: Basic abc==" the secret is before the first "=".
+      const shownName = /^[!#$%&'*+.^_`|~0-9A-Za-z-]*/.exec(name)?.[0] ?? "";
+      NetraLogger.notice(
+        "error",
+        `The header "${shownName}" is not sent, because its name or value has a line break or another character that headers can't have. ` +
+          "In NETRA_HEADERS, write headers as name=value, separated by commas.",
+      );
+    }
+    return result;
   }
 
   private _parseEnvHeaders(headers: string): Record<string, string> {
-    const result: Record<string, string> = {};
-    const pairs = headers.split(",");
-    for (const pair of pairs) {
+    const entries: Array<[string, string]> = [];
+    for (const pair of headers.split(",")) {
       const [key, ...valueParts] = pair.split("=");
-      if (key && valueParts.length > 0) {
-        result[key.trim()] = valueParts.join("=").trim();
+      if (key.trim() && valueParts.length > 0) {
+        entries.push([key, valueParts.join("=")]);
       }
     }
-    return result;
+    return this._cleanHeaders(entries);
   }
 
   /**
@@ -272,17 +384,8 @@ export class Config {
    * (through `headers` or NETRA_HEADERS); header names match case-insensitively.
    */
   private _validateApiKey(): void {
-    if (
-      !this.otlpEndpoint ||
-      !this.otlpEndpoint.toLowerCase().includes("getnetra") ||
-      this.apiKey
-    ) {
-      return;
-    }
-    const hasApiKeyHeader = Object.keys(this.headers).some(
-      (name) => name.toLowerCase() === NETRA_API_KEY_HEADER,
-    );
-    if (hasApiKeyHeader) {
+    // A key that can't be used has its own message.
+    if (!isNetraHost(this.otlpEndpoint) || process.env.NETRA_API_KEY?.trim() || hasHeader(this.headers, NETRA_API_KEY_HEADER)) {
       return;
     }
     NetraLogger.notice("error",
@@ -291,17 +394,18 @@ export class Config {
     );
   }
 
+  /** Adds the key to the headers. A header the app set itself is never replaced. */
   private _setupAuthentication(): void {
     if (!this.apiKey || !this.otlpEndpoint) {
       return;
     }
 
-    const isNetra = this.otlpEndpoint.toLowerCase().includes("getnetra");
-    const authKey = isNetra ? "x-api-key" : "Authorization";
-    const authValue = isNetra ? this.apiKey : `Bearer ${this.apiKey}`;
-
-    if (!this.headers[authKey]) {
-      this.headers[authKey] = authValue;
+    if (!hasHeader(this.headers, NETRA_API_KEY_HEADER)) {
+      this.headers[NETRA_API_KEY_HEADER] = this.apiKey;
+    }
+    // A self-hosted Netra can be behind a gateway that checks this one.
+    if (!isNetraHost(this.otlpEndpoint) && !hasHeader(this.headers, "Authorization")) {
+      this.headers.Authorization = `Bearer ${this.apiKey}`;
     }
   }
 
@@ -359,10 +463,6 @@ export class Config {
     }
   }
 
-  private _setTraceContentEnv(): void {
-    process.env.TRACELOOP_TRACE_CONTENT = this.traceContent ? "true" : "false";
-  }
-
   /**
    * Format the OTLP endpoint URL by appending /v1/traces if not already present
    */
@@ -385,34 +485,24 @@ export class Config {
   }
 
   /**
-   * Set Traceloop environment variables based on Netra config.
-   * This ensures the Traceloop SDK picks up our configuration.
+   * Prepare the environment for Traceloop's `initialize()` and return a
+   * function that restores it. Call the restore function right after
+   * `initialize()` returns.
+   *
+   * Only OTEL_RESOURCE_ATTRIBUTES is set: Traceloop's NodeSDK reads it while
+   * starting, which is how service.name, deployment.environment and custom
+   * resource attributes reach the Resource. Restoring it afterwards keeps it
+   * out of child processes. The endpoint, API key and headers are passed to
+   * Traceloop directly and are no longer copied into TRACELOOP_* variables,
+   * which every child process inherited (JS-SEC-007).
    */
-  public setTraceloopEnv(): void {
-    // Set TRACELOOP_BASE_URL so Traceloop SDK uses our endpoint
-    if (this.otlpEndpoint && !process.env.TRACELOOP_BASE_URL) {
-      process.env.TRACELOOP_BASE_URL = this.otlpEndpoint;
-    }
-
-    // Set TRACELOOP_API_KEY if we have one
-    if (this.apiKey && !process.env.TRACELOOP_API_KEY) {
-      process.env.TRACELOOP_API_KEY = this.apiKey;
-    }
-
-    // Set headers for Traceloop
-    if (
-      Object.keys(this.headers).length > 0 &&
-      !process.env.TRACELOOP_HEADERS
-    ) {
-      const headerStr = Object.entries(this.headers)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(",");
-      process.env.TRACELOOP_HEADERS = headerStr;
-    }
-
-    // Set OTEL_RESOURCE_ATTRIBUTES so the TracerProvider Resource carries
-    // service.name and deployment.environment attributes.
+  public setTraceloopEnv(): () => void {
+    const previous = process.env.OTEL_RESOURCE_ATTRIBUTES;
     this._setResourceAttributesEnv();
+    return () => {
+      if (previous === undefined) delete process.env.OTEL_RESOURCE_ATTRIBUTES;
+      else process.env.OTEL_RESOURCE_ATTRIBUTES = previous;
+    };
   }
 
   private _setResourceAttributesEnv(): void {
@@ -433,9 +523,9 @@ export class Config {
       for (const pair of existing.split(",")) {
         const eqIdx = pair.indexOf("=");
         if (eqIdx <= 0) continue;
-        const key = decodeURIComponent(pair.slice(0, eqIdx).trim());
+        const key = safeDecodeURIComponent(pair.slice(0, eqIdx).trim());
         if (key) {
-          attrs[key] = decodeURIComponent(pair.slice(eqIdx + 1).trim());
+          attrs[key] = safeDecodeURIComponent(pair.slice(eqIdx + 1).trim());
         }
       }
     }

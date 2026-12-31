@@ -13,6 +13,7 @@ import { Span } from "@opentelemetry/api";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setupTracing } from "../../__fixtures__/llm-test-utils";
+import { serializeAttribute } from "../../utils/serialization";
 import { NetraLanggraphInstrumentor } from "./index";
 import { setLlmRequestAttributes, setToolAttributes } from "./utils";
 
@@ -77,6 +78,22 @@ describe("LangGraph instrumentation", () => {
     expect(span.attributes["netra.entity.output"]).toContain("answer to 2+2");
   });
 
+  // C-AC14
+  it("records a question of 200,000 characters as valid JSON", async () => {
+    await graph.invoke({ question: "x".repeat(200_000) });
+
+    const [span] = tracing.spans(WORKFLOW);
+    for (const key of ["netra.entity.input", "netra.entity.output"]) {
+      const recorded = String(span.attributes[key]);
+      expect(recorded.length).toBeLessThanOrEqual(60_000);
+      expect(JSON.stringify(JSON.parse(recorded))).toContain("xxxxxxxxxx");
+      // What the serialization processor then exports.
+      const exported = String(serializeAttribute(recorded, 30_000));
+      expect(exported.length).toBeLessThanOrEqual(30_000);
+      expect(JSON.stringify(JSON.parse(exported))).toContain("xxxxxxxxxx");
+    }
+  });
+
   it("stream() returns LangGraph's stream, so getReader() still works", async () => {
     const stream: any = await graph.stream({ question: "2+2" });
     const reader = stream.getReader();
@@ -129,6 +146,32 @@ describe("LangGraph instrumentation", () => {
     for (const span of spans) {
       expect(JSON.stringify(span.attributes)).not.toContain("SECRET");
     }
+  });
+
+  // JS-MEM-003: reading through getReader() or cancelling never iterated the
+  // stream, so the workflow span was never ended or exported.
+  it("ends the span when the stream is read through getReader()", async () => {
+    const stream: any = await graph.stream({ question: "reader" });
+    const reader = stream.getReader();
+    for (let r = await reader.read(); !r.done; r = await reader.read()) { /* drain */ }
+
+    expect(tracing.spans(WORKFLOW)).toHaveLength(1);
+  });
+
+  it("ends the span when a reader is cancelled", async () => {
+    const stream: any = await graph.stream({ question: "reader-cancel" });
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+
+    expect(tracing.spans(WORKFLOW)).toHaveLength(1);
+  });
+
+  it("ends the span when the stream is cancelled without being read", async () => {
+    const stream: any = await graph.stream({ question: "cancel" });
+    await stream.cancel();
+
+    expect(tracing.spans(WORKFLOW)).toHaveLength(1);
   });
 
   it("records no graph input or output with content tracing off", async () => {

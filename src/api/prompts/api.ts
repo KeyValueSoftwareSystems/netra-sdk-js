@@ -12,6 +12,7 @@ export class Prompts {
   private config: Config;
   private client: PromptsHttpClient;
   private cache: TTLCache<PromptResponse>;
+  private readonly inFlight = new Map<string, Promise<PromptResponse | null>>();
 
   constructor(config: Config) {
     this.config = config;
@@ -22,6 +23,7 @@ export class Prompts {
   /** Clear all cached prompt entries. */
   clearCache(): void {
     this.cache.clear();
+    this.inFlight.clear();
   }
 
   /**
@@ -40,27 +42,44 @@ export class Prompts {
 
     const label = params.label ?? "production";
     const useCache = params.useCache === true;
-    const cacheKey = `prompt:${params.name}:${label}`;
+    // JSON keeps names and labels that contain ":" apart.
+    const cacheKey = `prompt:${JSON.stringify([params.name, label])}`;
 
-    if (useCache) {
-      const cached = this.cache.get(cacheKey);
-      if (cached !== undefined) {
-        return cached;
-      }
+    if (!useCache) {
+      return this.fetchPrompt(params.name, label);
     }
 
-    const result = await this.client.getPromptVersion(params.name, label);
+    const cached = this.cache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
 
+    // Concurrent misses share one request, and each caller gets its own copy.
+    const shared = this.inFlight.get(cacheKey);
+    if (shared) {
+      return structuredClone(await shared);
+    }
+
+    // clearCache() forgets the request, so an answer that arrives later is not cached.
+    const isCurrent = () => this.inFlight.get(cacheKey) === request;
+    const request: Promise<PromptResponse | null> = this.fetchPrompt(params.name, label)
+      .then((data) => {
+        if (data !== null && isCurrent()) this.cache.set(cacheKey, data, params.cacheTtl);
+        return data;
+      })
+      .finally(() => {
+        if (isCurrent()) this.inFlight.delete(cacheKey);
+      });
+    this.inFlight.set(cacheKey, request);
+    // The cache and the waiting callers copy the answer before this caller gets it.
+    return request;
+  }
+
+  private async fetchPrompt(name: string, label: string): Promise<PromptResponse | null> {
+    const result = await this.client.getPromptVersion(name, label);
     if (!result) {
       return null;
     }
-
-    const data = result.data ?? null;
-
-    if (data !== null && useCache) {
-      this.cache.set(cacheKey, data, params.cacheTtl);
-    }
-
-    return data;
+    return result.data ?? null;
   }
 }

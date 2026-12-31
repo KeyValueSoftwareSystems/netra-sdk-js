@@ -27,6 +27,12 @@ describe("RootSpanProcessor", () => {
     expect(RootSpanProcessor.getRootSpan(spans[0])).toBe(spans[0]);
   });
 
+  // C-AC15
+  it("tracks 10,000 of 10,001 open roots that the app still holds", () => {
+    const spans = Array.from({ length: LIMIT + 1 }, (_, i) => tracer.startSpan("open", {}, remote(id(i))));
+    expect(spans.filter((span) => rootOf(span) === span)).toHaveLength(LIMIT);
+  });
+
   it("does not count roots that ended", () => {
     const open = tracer.startSpan("open", {}, remote(id(LIMIT * 2)));
     for (let i = 0; i < LIMIT + 2; i++) tracer.startSpan("ended", {}, remote(id(i))).end();

@@ -1,9 +1,11 @@
-import axios, { AxiosInstance, AxiosResponse, AxiosError } from "axios";
-import { Config } from "../config";
+import axios, { Axios, AxiosResponse, AxiosError } from "axios";
+import { Config, hasHeader } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
+import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect, resolveApiUrl } from "../utils/redirects";
 import { ConversationResponse, SimulationItem } from "./models";
+import { createPrivateAxios, MAX_TIMER_MS } from "./private-axios";
 import { parseFiles } from "./utils";
 
 const LOG_PREFIX = "netra.simulation";
@@ -21,7 +23,8 @@ export interface InitializeRunResult {
  * Internal HTTP client for simulation API endpoints.
  */
 export class SimulationHttpClient {
-    private client: AxiosInstance | null = null;
+    private client: Axios | null = null;
+    private timeoutMs = DEFAULT_TIMEOUT;
 
     constructor(config: Config) {
         this.client = this._createClient(config);
@@ -30,7 +33,7 @@ export class SimulationHttpClient {
     /**
      * Create and configure the HTTP client.
      */
-    private _createClient(config: Config): AxiosInstance | null {
+    private _createClient(config: Config): Axios | null {
         const endpoint = (config.otlpEndpoint || "").trim();
         if (!endpoint) {
             // Debug only: init already shows one MISSING_ENDPOINT_NOTICE covering API calls.
@@ -41,20 +44,32 @@ export class SimulationHttpClient {
         const baseURL = this._resolveBaseUrl(endpoint);
         const headers = this._buildHeaders(config);
         const timeout = this._getTimeout();
+        this.timeoutMs = timeout;
 
         try {
-            const instance = axios.create({
+            const instance = createPrivateAxios({
                 baseURL,
                 headers,
                 timeout,
+                maxContentLength: MAX_API_RESPONSE_BYTES,
+                maxRedirects: MAX_API_REDIRECTS,
+                beforeRedirect: (options, _response, request) => {
+                    resolveApiRedirect(options.href, request.url);
+                },
             });
 
             // Inject W3C trace context (traceparent/tracestate) into every
             // outgoing request so the Netra backend can join the active trace.
             instance.interceptors.request.use(
                 (config) => {
+                    resolveApiUrl("", baseURL); // Throws if the endpoint can't be used.
                     const traceHeaders = injectTraceContextHeaders({});
                     Object.assign(config.headers, traceHeaders);
+                    // axios' own timeout ends when the response starts. The signal
+                    // also covers the body and redirects, and keeps no process alive.
+                    if (timeout > 0) {
+                        config.signal = AbortSignal.timeout(Math.min(Math.ceil(timeout), MAX_TIMER_MS));
+                    }
                     return config;
                 },
                 (error) => Promise.reject(error),
@@ -82,8 +97,8 @@ export class SimulationHttpClient {
      * Build request headers from configuration.
      */
     private _buildHeaders(config: Config): Record<string, string> {
-        const headers: Record<string, string> = { ...config.headers };
-        if (config.apiKey) {
+        const headers: Record<string, string> = { ...config.headers, "Content-Type": "application/json" };
+        if (config.apiKey && !hasHeader(headers, "x-api-key")) {
             headers["x-api-key"] = config.apiKey;
         }
         return headers;
@@ -330,6 +345,10 @@ export class SimulationHttpClient {
      * Extract error message from response or exception.
      */
     private _extractErrorMessage(error: any): string {
+        // The time limit is the only thing that cancels a call.
+        if (axios.isCancel(error)) {
+            return `timed out after ${this.timeoutMs / 1000}s`;
+        }
         if (axios.isAxiosError(error)) {
             const axiosError = error as AxiosError;
             if (axiosError.response?.data) {

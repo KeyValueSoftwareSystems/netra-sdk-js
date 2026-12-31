@@ -20,16 +20,28 @@ export { ConversationType };
 const MODULE_NAME = "netra.session-manager";
 
 /**
- * Per-async-scope state: entity name stacks and a name→span registry.
- * Deliberately minimal — live span references belong to OTel's context, not here.
+ * Per-async-scope state: the entity name stacks. Span references belong to
+ * OTel's context, not here, so a span that never ends is not kept (JS-MEM-005).
+ *
+ * A scope is never mutated: entering an entity copies it (`runWithEntity`).
+ * Each decorated call therefore sees only its own ancestors, and concurrent
+ * requests cannot interleave their stacks (JS-SEC-018).
  */
 interface EntityContext {
-  workflowStack: string[];
-  taskStack: string[];
-  agentStack: string[];
-  spanStack: string[];
-  spansByName: Map<string, Span[]>;
+  readonly workflowStack: readonly string[];
+  readonly taskStack: readonly string[];
+  readonly agentStack: readonly string[];
+  readonly spanStack: readonly string[];
 }
+
+type EntityStackKey = "workflowStack" | "taskStack" | "agentStack" | "spanStack";
+
+const STACK_FOR_ENTITY: Record<string, EntityStackKey> = {
+  workflow: "workflowStack",
+  task: "taskStack",
+  agent: "agentStack",
+  span: "spanStack",
+};
 
 type ConversationEntry = {
   type: string;
@@ -40,17 +52,16 @@ type ConversationEntry = {
 
 const entityStorage = new AsyncLocalStorage<EntityContext>();
 
-// Global fallback for single-threaded / non-async entry points
-const globalFallbackContext: EntityContext = {
-  workflowStack: [],
-  taskStack: [],
-  agentStack: [],
-  spanStack: [],
-  spansByName: new Map(),
-};
+// Read-only state for code running outside any entity scope. Never mutated.
+const EMPTY_ENTITY_CONTEXT: EntityContext = Object.freeze({
+  workflowStack: Object.freeze([]),
+  taskStack: Object.freeze([]),
+  agentStack: Object.freeze([]),
+  spanStack: Object.freeze([]),
+});
 
 function getEntityContext(): EntityContext {
-  return entityStorage.getStore() ?? globalFallbackContext;
+  return entityStorage.getStore() ?? EMPTY_ENTITY_CONTEXT;
 }
 
 /**
@@ -59,83 +70,37 @@ function getEntityContext(): EntityContext {
  * independent entity stacks.
  */
 export function runWithEntityContext<T>(fn: () => T): T {
-  const ctx: EntityContext = {
-    workflowStack: [],
-    taskStack: [],
-    agentStack: [],
-    spanStack: [],
-    spansByName: new Map(),
-  };
-  return entityStorage.run(ctx, fn);
+  return entityStorage.run(EMPTY_ENTITY_CONTEXT, fn);
+}
+
+/**
+ * Run `fn` in a new entity scope: a copy of the caller's scope with
+ * `entityName` pushed onto the `entityType` stack. Spans started inside `fn`
+ * (synchronously or in its async continuations) see it; the caller's scope
+ * and concurrent calls never do. Unknown entity types change nothing.
+ */
+export function runWithEntity<T>(entityType: string, entityName: string, fn: () => T): T {
+  const current = getEntityContext();
+  const key = STACK_FOR_ENTITY[entityType];
+  const next = key ? { ...current, [key]: [...current[key], entityName] } : current;
+  return entityStorage.run(next, fn);
+}
+
+/** Remembers the current entity scope for work that runs later, such as the body of a generator. */
+export function captureEntityScope(): <T>(fn: () => T) => T {
+  const scope = getEntityContext();
+  return (fn) => entityStorage.run(scope, fn);
 }
 
 // SessionManager
 
 export class SessionManager {
-
-  // Span registry (name → stack)
-
-  static registerSpan(name: string, span: Span): void {
-    try {
-      const ctx = getEntityContext();
-      const stack = ctx.spansByName.get(name) ?? [];
-      stack.push(span);
-      ctx.spansByName.set(name, stack);
-    } catch (e) {
-      NetraLogger.error(`Failed to register span '${name}':`, e);
-    }
-  }
-
-  static unregisterSpan(name: string, span: Span): void {
-    try {
-      const ctx = getEntityContext();
-      const stack = ctx.spansByName.get(name);
-      if (!stack) return;
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i] === span) {
-          stack.splice(i, 1);
-          break;
-        }
-      }
-      if (stack.length === 0) ctx.spansByName.delete(name);
-    } catch (e) {
-      NetraLogger.error(`Failed to unregister span '${name}':`, e);
-    }
-  }
-
-  static getSpanByName(name: string): Span | undefined {
-    const ctx = getEntityContext();
-    const stack = ctx.spansByName.get(name);
-    return stack?.length ? stack[stack.length - 1] : undefined;
-  }
-
   // Entity stacks (workflow / task / agent / span)
-
-  static pushEntity(entityType: string, entityName: string): void {
-    const ctx = getEntityContext();
-    switch (entityType) {
-      case "workflow": ctx.workflowStack.push(entityName); break;
-      case "task":     ctx.taskStack.push(entityName);     break;
-      case "agent":    ctx.agentStack.push(entityName);    break;
-      case "span":     ctx.spanStack.push(entityName);     break;
-    }
-  }
-
-  static popEntity(entityType: string): string | undefined {
-    const ctx = getEntityContext();
-    switch (entityType) {
-      case "workflow": return ctx.workflowStack.pop();
-      case "task":     return ctx.taskStack.pop();
-      case "agent":    return ctx.agentStack.pop();
-      case "span":     return ctx.spanStack.pop();
-      default:         return undefined;
-    }
-  }
 
   static getCurrentEntityAttributes(): Record<string, string> {
     const ctx = getEntityContext();
     const attrs: Record<string, string> = {};
-    const last = <T>(arr: T[]) => arr[arr.length - 1];
+    const last = <T>(arr: readonly T[]) => arr[arr.length - 1];
     if (ctx.workflowStack.length) attrs[`${Config.LIBRARY_NAME}.workflow.name`] = last(ctx.workflowStack)!;
     if (ctx.taskStack.length)     attrs[`${Config.LIBRARY_NAME}.task.name`]     = last(ctx.taskStack)!;
     if (ctx.agentStack.length)    attrs[`${Config.LIBRARY_NAME}.agent.name`]    = last(ctx.agentStack)!;
@@ -143,12 +108,12 @@ export class SessionManager {
     return attrs;
   }
 
+  /**
+   * Clear the entity stacks for the rest of the current async flow. The
+   * caller's enclosing scope is not modified.
+   */
   static clearEntityStacks(): void {
-    const ctx = getEntityContext();
-    ctx.workflowStack = [];
-    ctx.taskStack     = [];
-    ctx.agentStack    = [];
-    ctx.spanStack     = [];
+    if (entityStorage.getStore()) entityStorage.enterWith(EMPTY_ENTITY_CONTEXT);
   }
 
   // OTel context helpers

@@ -41,6 +41,33 @@ describe("ScrubbingSpanProcessor", () => {
     expect(attributes["note"]).toBe("[SCRUBBED]");
   });
 
+  it("records the replacement when a start or event attribute cannot be scrubbed", () => {
+    const unscrubbable = () =>
+      Object.assign(["jane@example.com"], {
+        map() {
+          throw new Error("boom");
+        },
+      });
+    const events: unknown[] = [];
+    const attributes: Record<string, unknown> = { tags: unscrubbable(), note: "jane@example.com" };
+    const span = {
+      attributes,
+      setAttribute(key: string, value: unknown) {
+        attributes[key] = value;
+        return span;
+      },
+      addEvent(_name: string, eventAttributes: unknown) {
+        events.push(eventAttributes);
+        return span;
+      },
+    } as unknown as Span;
+    new ScrubbingSpanProcessor().onStart(span, {} as Context);
+    span.addEvent("log", { tags: unscrubbable() as string[], note: "jane@example.com" });
+
+    expect(attributes).toEqual({ tags: "[SCRUBBED]", note: "[SCRUBBED]" });
+    expect(events).toEqual([{ tags: "[SCRUBBED]", note: "[SCRUBBED]" }]);
+  });
+
   it("scrubs each message of a JSON list, so a secret at the end of one doesn't swallow the next", () => {
     const { span, attributes } = scrubbedSpan();
     span.setAttribute(

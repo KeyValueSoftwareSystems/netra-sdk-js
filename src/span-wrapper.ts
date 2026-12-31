@@ -10,8 +10,8 @@ import {
   trace,
 } from "@opentelemetry/api";
 import { Config } from "./config";
+import { CANCELLED_ATTRIBUTE } from "./instrumentation/utils";
 import { contextWithLocalBlockedPatterns } from "./processors/localfiltering-span-processor";
-import { SessionManager } from "./session-manager";
 import { ActionModel, SpanAttributes, SpanType, UsageModel } from "./types";
 
 export class SpanWrapper {
@@ -70,7 +70,6 @@ export class SpanWrapper {
     // propagates both parent-span and blocking baggage to child spans.
     if (this.span) {
       this.activeContext = trace.setSpan(ctx, this.span);
-      SessionManager.registerSpan(this.name, this.span);
     }
 
     return this;
@@ -97,7 +96,7 @@ export class SpanWrapper {
       }
     }
 
-    this.setAttribute(`${Config.LIBRARY_NAME}.status`, this.status);
+    if (this.status !== "unknown") this.setAttribute(`${Config.LIBRARY_NAME}.status`, this.status);
 
     if (this.span) {
       for (const [key, value] of Object.entries(this.attributes)) {
@@ -106,7 +105,6 @@ export class SpanWrapper {
         }
       }
 
-      SessionManager.unregisterSpan(this.name, this.span);
       this.span.end();
     }
 
@@ -187,6 +185,17 @@ export class SpanWrapper {
     if (this.span) {
       this.span.setStatus({ code: SpanStatusCode.OK });
     }
+    return this;
+  }
+
+  /**
+   * @internal The stream this span covers has no known outcome: the app stopped
+   * reading it, or read it in a way Netra can't see. The span gets no status.
+   */
+  setWithoutOutcome(end: "cancelled" | "unknown"): this {
+    if (this.status !== "pending") return this;
+    this.status = end;
+    if (end === "cancelled") this.span?.setAttribute(CANCELLED_ATTRIBUTE, true);
     return this;
   }
 

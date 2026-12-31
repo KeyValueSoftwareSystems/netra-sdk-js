@@ -1,9 +1,11 @@
 import { AttributeValue, Attributes, Context, Span, TimeInput } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor, TimedEvent } from "@opentelemetry/sdk-trace-base";
+import { Config } from "../config";
 import { buildMessages, toolCallEntry } from "../instrumentation/message-builder";
 import { isTraceContentEnabled, REDACTED, redactToolSecrets, sanitizeToolsForTrace } from "../instrumentation/utils";
 import { NetraLogger } from "../netraLogger";
 import { isSecretName } from "../utils/secret-names";
+import { cutText } from "../utils/serialization";
 
 // Failsafe for third-party instrumentations (e.g. Traceloop) that still emit indexed
 // gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* keys. Those keys are folded into the
@@ -28,7 +30,17 @@ const NETRA_ROOT_OUTPUT = "netra.root.output";
 const NETRA_ENTITY_INPUT = "netra.entity.input";
 const NETRA_ENTITY_OUTPUT = "netra.entity.output";
 
-const MAX_PARSE_LEN = 1_000_000;
+/**
+ * Longest entity input/output JSON parsed to extract `inputs`/`outputs`.
+ * Larger values are kept as-is and cut by the serialization layer, instead of
+ * being parsed and re-stringified in full (JS-PERF-012).
+ */
+const maxParseLen = (): number => Config.SPAN_ATTRIBUTE_MAX_SIZE * 2;
+
+/** One prompt/completion field, cut to the attribute size limit (JS-MEM-006). */
+function capField(value: AttributeValue): string {
+  return cutText(String(value), Config.SPAN_ATTRIBUTE_MAX_SIZE);
+}
 
 /**
  * Keys that carry prompts, completions, function I/O or other user content.
@@ -223,7 +235,7 @@ function foldCreationAttributes(span: Span): void {
 function extractTraceloopInput(raw: AttributeValue): string {
   try {
     const str = String(raw);
-    if (typeof raw === "string" && str.length > MAX_PARSE_LEN) return str;
+    if (typeof raw === "string" && str.length > maxParseLen()) return str;
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     const payload =
       parsed && typeof parsed === "object" && "inputs" in parsed
@@ -238,7 +250,7 @@ function extractTraceloopInput(raw: AttributeValue): string {
 function extractTraceloopOutput(raw: AttributeValue): string {
   try {
     const str = String(raw);
-    if (typeof raw === "string" && str.length > MAX_PARSE_LEN) return str;
+    if (typeof raw === "string" && str.length > maxParseLen()) return str;
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     const payload =
       parsed && typeof parsed === "object" && "outputs" in parsed
@@ -412,7 +424,7 @@ export class SpanIOProcessor implements SpanProcessor {
           const isPrompt = kind.startsWith("prompt");
           const messages = isPrompt ? prompts : completions;
           const idx = parseInt(index, 10);
-          messages.set(idx, { ...messages.get(idx), [field]: String(value) });
+          messages.set(idx, { ...messages.get(idx), [field]: capField(value) });
           if (isPrompt) {
             genAiOwnsInput ||= !inputLocked() && inputIsEmpty();
           } else {

@@ -10,10 +10,11 @@ import {
   context,
 } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
-import { defineHidden, isDict, isPromise } from "../utils";
+import { defineHidden, isDict, isPromise, isValidChoiceIndex, recordResponseEnd } from "../utils";
 import { mergeToolCallDeltas } from "../message-builder";
 import {
   isAsyncIterable,
+  ResponseEnd,
   wrapResponse,
 } from "../../utils/response-handler";
 import {
@@ -131,6 +132,12 @@ function mistralWrapper(
   };
 }
 
+/** The signal in Mistral's request options, `{ signal }` or `{ fetchOptions: { signal } }`. */
+function requestSignal(args: unknown[]): AbortSignal | undefined {
+  const options = args[1] as { signal?: AbortSignal; fetchOptions?: { signal?: AbortSignal } } | undefined;
+  return options?.signal ?? options?.fetchOptions?.signal;
+}
+
 function mistralStreamWrapper(
   tracer: Tracer,
   spanName: string,
@@ -173,7 +180,9 @@ function mistralStreamWrapper(
           withContext: (fn) => fn(),
           onChunk: (chunk) => collector.processChunk(chunk),
           onError: (error) => recordSpanError(span, error),
-          finalize: (status) => collector.finish(status),
+          isComplete: () => collector.isComplete(),
+          signal: requestSignal(args),
+          finalize: (end) => collector.finish(end),
         });
       }
       return new StreamingWrapper(span, response, startTime, kwargs);
@@ -341,6 +350,7 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
       if (Array.isArray(dataChoices)) {
         for (const choice of dataChoices) {
           const index = Number(choice.index || 0);
+          if (!isValidChoiceIndex(index)) continue;
           this.ensureChoice(index);
 
           const delta = (choice.delta || {}) as Record<string, unknown>;
@@ -378,6 +388,7 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
     if (Array.isArray(chunkChoices) && chunkChoices.length > 0) {
       for (const choice of chunkChoices) {
         const index = Number(choice.index || 0);
+        if (!isValidChoiceIndex(index)) continue;
         this.ensureChoice(index);
 
         const delta = (choice.delta || {}) as Record<string, unknown>;
@@ -407,7 +418,11 @@ export class StreamingWrapper implements Iterable<unknown>, Iterator<unknown> {
       this.completeResponse.usage = chunkDict.usage;
     }
 
-    this.span.addEvent("llm.content.completion.chunk");
+    // Per-chunk events only in debug mode, as for Anthropic and google-genai:
+    // past the event limit each one still allocates and shifts (JS-PERF-014).
+    if (NetraLogger.isDebugMode()) {
+      this.span.addEvent("llm.content.completion.chunk");
+    }
   }
 
   private finalizeSpan(error?: unknown): void {
@@ -493,6 +508,7 @@ class AsyncStreamCollector {
       if (Array.isArray(dataChoices)) {
         for (const choice of dataChoices) {
           const index = Number(choice.index || 0);
+          if (!isValidChoiceIndex(index)) continue;
           this.ensureChoice(index);
 
           const delta = (choice.delta || {}) as Record<string, unknown>;
@@ -530,6 +546,7 @@ class AsyncStreamCollector {
     if (Array.isArray(chunkChoices) && chunkChoices.length > 0) {
       for (const choice of chunkChoices) {
         const index = Number(choice.index || 0);
+        if (!isValidChoiceIndex(index)) continue;
         this.ensureChoice(index);
 
         const delta = (choice.delta || {}) as Record<string, unknown>;
@@ -559,16 +576,23 @@ class AsyncStreamCollector {
       this.completeResponse.usage = chunkDict.usage;
     }
 
-    this.span.addEvent("llm.content.completion.chunk");
+    // Per-chunk events only in debug mode, as for Anthropic and google-genai:
+    // past the event limit each one still allocates and shifts (JS-PERF-014).
+    if (NetraLogger.isDebugMode()) {
+      this.span.addEvent("llm.content.completion.chunk");
+    }
   }
 
-  finish(status: "ok" | "error"): void {
+  isComplete(): boolean {
+    return (this.completeResponse.choices as Array<Record<string, unknown>>).some((choice) => choice.finishReason);
+  }
+
+  finish(end: ResponseEnd): void {
     const endTime = Date.now();
     const duration = (endTime - this.startTime) / 1000;
     setResponseAttributes(this.span, this.completeResponse);
     this.span.setAttribute("llm.response.duration", duration);
-    // On error, the status and exception were already recorded by onError.
-    if (status === "ok") this.span.setStatus({ code: SpanStatusCode.OK });
+    recordResponseEnd(this.span, end);
     this.span.end();
   }
 }

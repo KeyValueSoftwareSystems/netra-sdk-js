@@ -2,19 +2,23 @@
  * Instrumentation setup for Netra SDK
  */
 
-import { context, trace } from "@opentelemetry/api";
+import { context, propagation, TextMapPropagator, trace } from "@opentelemetry/api";
 import {
   ConsoleSpanExporter,
+  ReadableSpan,
   SpanExporter,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { initialize, InitializeOptions } from "@traceloop/node-server-sdk";
+// Type-only: the Traceloop SDK and its dependency tree are loaded on the
+// first Netra.init(), not when netra-sdk is imported (JS-PERF-007).
+import type { InitializeOptions } from "@traceloop/node-server-sdk";
 import { createRequire } from "module";
 import {
   Config,
   DEFAULT_INSTRUMENTS,
   DEFAULT_INSTRUMENTS_FOR_ROOT,
   NetraInstruments,
+  parseEndpoint,
 } from "../config";
 import { NetraLogger } from "../netraLogger";
 import {
@@ -40,15 +44,14 @@ import { typeSafeInstrumentor } from "./typesafe";
 import { fetchUrlHook, incomingUrlHook, outgoingUrlHook } from "./url-hooks";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
-import { propagation, TextMapPropagator } from "@opentelemetry/api";
 import {
   CompositePropagator,
+  ExportResultCode,
   W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from "@opentelemetry/core";
 import { NETRA_PROPAGATOR, NetraBaggagePropagator } from "../utils/netra-baggage-propagator";
 
-// Interface for TracerProvider with addSpanProcessor method
 interface TracerProviderWithProcessors {
   addSpanProcessor(processor: SpanProcessor): void;
 }
@@ -85,6 +88,131 @@ function isPackageInstalled(packageName: string): boolean {
  */
 export let instrumentationsReady: Promise<void> = Promise.resolve();
 
+type Traceloop = typeof import("@traceloop/node-server-sdk");
+
+/**
+ * Load the Traceloop SDK. Done by `Netra.init()` and not on import, because it
+ * and its dependencies take about half a second (JS-PERF-007).
+ */
+function requireTraceloop(): Traceloop | undefined {
+  try {
+    return require("@traceloop/node-server-sdk") as Traceloop;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The same with `import()`, for an app bundled into one file: bundlers include
+ * what is imported this way, and `require()` finds nothing without `node_modules`.
+ */
+async function importTraceloop(): Promise<Traceloop | undefined> {
+  try {
+    const imported = await import("@traceloop/node-server-sdk");
+    // A bundle that is split into several files has only the default export.
+    const sdk = typeof imported.initialize === "function" ? imported : (imported as { default?: Traceloop }).default;
+    if (typeof sdk?.initialize !== "function") throw new Error("the module has no initialize()");
+    return sdk;
+  } catch (e) {
+    NetraLogger.notice(
+      "error",
+      `Tracing is off, because @traceloop/node-server-sdk can't be loaded: ${e instanceof Error ? e.message : String(e)}. ` +
+        "Fix: install netra-sdk with its dependencies, or include them in your bundle.",
+    );
+    return undefined;
+  }
+}
+
+/** The OTLP exporter of the current init, if one was created. */
+let activeOtlpExporter: TrialAwareOTLPExporter | undefined;
+
+/** Wait for the span uploads that are sending or queued. */
+export async function settlePendingExports(): Promise<void> {
+  await activeOtlpExporter?.forceFlush();
+}
+
+/**
+ * Abort span uploads still in flight. Used by `Netra.shutdown()` once its
+ * flush budget is spent, so a hung endpoint cannot keep the process alive.
+ */
+export async function abortPendingExports(): Promise<void> {
+  activeOtlpExporter?.abortPending();
+  await settlePendingExports();
+}
+
+/** Say how many spans were lost since the last warning. A finished process would never run the timer that does. */
+export function reportLostSpans(): void {
+  activeOtlpExporter?.noticeRemainingLoss();
+}
+
+/** OpenTelemetry's batching processor drops spans without a word when its queue is full. It counts them in a private field. */
+function reportQueueDrops(exportProcessor: SpanProcessor, exporter: TrialAwareOTLPExporter | undefined): void {
+  const counter = exportProcessor as { _droppedSpansCount?: number };
+  const queueSpan = exportProcessor.onEnd.bind(exportProcessor);
+  exportProcessor.onEnd = (span) => {
+    const droppedBefore = counter._droppedSpansCount ?? 0;
+    queueSpan(span);
+    if ((counter._droppedSpansCount ?? 0) > droppedBefore) exporter?.reportLoss(1, "The queue of finished spans is full.");
+  };
+}
+
+/** True once Traceloop's one-shot initialize() has run in this process. */
+let traceloopStarted = false;
+/** The TracerProvider Traceloop registered, unless the app had registered one before. */
+let netraTracerProvider: unknown;
+/** What the last init added, and to which provider. */
+let attached: { provider: unknown; processors: SpanProcessor[] } | undefined;
+
+/** Traceloop insists on creating an exporter. Netra adds its own, which it can replace on a later init. */
+const DISCARD: SpanExporter = {
+  export: (_spans, done) => done({ code: ExportResultCode.SUCCESS }),
+  shutdown: async () => {},
+};
+
+/** The provider that spans go to, behind OpenTelemetry's proxy. */
+function currentTracerProvider(): unknown {
+  const provider = trace.getTracerProvider() as { getDelegate?(): unknown };
+  return provider.getDelegate?.() ?? provider;
+}
+
+/**
+ * The provider's own list of span processors. OpenTelemetry 2 has no public way
+ * to add or remove one. Found by structure, because bundlers rename classes.
+ */
+function processorList(provider: unknown): SpanProcessor[] | undefined {
+  type Multi = { _spanProcessors?: unknown };
+  const { _activeSpanProcessor, activeSpanProcessor } = provider as { _activeSpanProcessor?: Multi; activeSpanProcessor?: Multi };
+  const list = (_activeSpanProcessor ?? activeSpanProcessor)?._spanProcessors;
+  return Array.isArray(list) ? list : undefined;
+}
+
+/** OpenTelemetry 1 providers have this method. */
+function hasAddSpanProcessor(provider: unknown): provider is TracerProviderWithProcessors {
+  return typeof (provider as Partial<TracerProviderWithProcessors>).addSpanProcessor === "function";
+}
+
+function addProcessor(provider: unknown, processor: SpanProcessor): void {
+  if (hasAddSpanProcessor(provider)) provider.addSpanProcessor(processor);
+  else processorList(provider)?.push(processor);
+}
+
+/**
+ * Remove what an earlier init added, exporter included. Otherwise every init
+ * after a shutdown would record and send each span once more (JS-MEM-008).
+ */
+function detachNetra(): void {
+  if (!attached) return;
+  const list = processorList(attached.provider);
+  for (const processor of attached.processors) {
+    const index = list?.indexOf(processor) ?? -1;
+    if (index !== -1) list?.splice(index, 1);
+    // The old exporter still reads this one's map for the spans it has left.
+    if (processor instanceof LocalFilteringSpanProcessor) continue;
+    processor.shutdown().catch((e) => NetraLogger.debug("Failed to shut down a span processor:", e));
+  }
+  attached = undefined;
+}
+
 /** The propagator already registered in this process, if any. */
 function registeredPropagator(): TextMapPropagator | undefined {
   // The API registers only once and has no public getter; without a propagator it returns one with no fields.
@@ -111,8 +239,6 @@ function installNetraPropagator(): void {
     ),
   );
 }
-
-installNetraPropagator();
 
 function patchTraceloopLangchainCallbackHandler(): void {
   const applyPatch = (mod: any, sourceLabel: string) => {
@@ -202,6 +328,11 @@ function disableTraceloopLangchainCallbackHandler(): void {
     const callbackManagerModule = require("@langchain/core/callbacks/manager");
     const CallbackManager = callbackManagerModule?.CallbackManager;
     if (!CallbackManager || (CallbackManager as any).__netra_disable_traceloop) {
+      return;
+    }
+    // Only undo Traceloop's own patch: leave the app's @langchain/core alone
+    // when Traceloop did not touch it (JS-SEC-025).
+    if (!(CallbackManager as any)._traceloopPatched) {
       return;
     }
     const originalConfigureSync = (CallbackManager as any)._configureSync;
@@ -335,7 +466,25 @@ function resolveRootInstrumentNames(
   return resolved;
 }
 
+/**
+ * Starts tracing and returns the provider Netra's processors are on, or null
+ * when there is none. A promise only when Traceloop has to be loaded with `import()`.
+ */
 export function initInstrumentations(
+  config: Config,
+  instruments?: Set<NetraInstruments>,
+  blockInstruments?: Set<NetraInstruments>,
+  rootInstruments?: Set<NetraInstruments>,
+): TracerProviderWithProcessors | null | Promise<TracerProviderWithProcessors | null> {
+  const start = (traceloop: Traceloop) =>
+    startTracing(traceloop, config, instruments, blockInstruments, rootInstruments);
+  const traceloop = requireTraceloop();
+  if (traceloop) return start(traceloop);
+  return importTraceloop().then((imported) => (imported ? start(imported) : null));
+}
+
+function startTracing(
+  traceloop: Traceloop,
   config: Config,
   instruments?: Set<NetraInstruments>,
   blockInstruments?: Set<NetraInstruments>,
@@ -454,21 +603,33 @@ export function initInstrumentations(
 
   // Set Traceloop environment variables before initializing
   // This ensures the SDK picks up our configuration
-  config.setTraceloopEnv();
+  const restoreTraceloopEnv = config.setTraceloopEnv();
 
   // Debug: Log configuration being used
   NetraLogger.debug("Netra SDK Configuration:");
   NetraLogger.debug(`  App Name: ${config.appName}`);
-  NetraLogger.debug(`  OTLP Endpoint: ${config.otlpEndpoint || "(default - localhost:3002)"}`);
+  NetraLogger.debug(`  OTLP Endpoint: ${config.otlpEndpoint ? withoutCredentials(config.otlpEndpoint) : "(default - localhost:3002)"}`);
   NetraLogger.debug(`  API Key: ${config.apiKey ? "***" + config.apiKey.slice(-4) : "(not set)"}`);
   NetraLogger.debug(`  Trace Content: ${config.traceContent}`);
   NetraLogger.debug(`  Enable Scrubbing: ${config.enableScrubbing}`);
+
+  // An endpoint that is not a URL is never printed, because it can hold a password.
+  const endpoint = parseEndpoint(config.otlpEndpoint);
+  if (!config.otlpEndpoint) {
+    NetraLogger.notice("warn", MISSING_ENDPOINT_NOTICE);
+  } else if (!endpoint) {
+    NetraLogger.notice(
+      "error",
+      `${config.otlpEndpointSource} is not a valid http or https URL, so traces will NOT be sent to Netra and Netra API calls fail. ` +
+        "Fix: set NETRA_OTLP_ENDPOINT to https://api.getnetra.ai/telemetry (or https://api.eu.getnetra.ai/telemetry for EU projects).",
+    );
+  }
 
   // Initialize Traceloop SDK
   const traceloopOptions: InitializeOptions = {
     appName: config.appName,
     apiKey: config.apiKey,
-    baseUrl: config.otlpEndpoint,
+    baseUrl: endpoint && config.otlpEndpoint,
     disableBatch: config.disableBatch,
     traceContent: config.traceContent,
     headers: config.headers,
@@ -476,49 +637,30 @@ export function initInstrumentations(
     silenceInitializationMessage: !config.debugMode,
     // Netra has its own prompts API and never uses Traceloop's prompt registry.
     // Left on, Traceloop fetches prompts from api.traceloop.com whenever no
-    // endpoint is set, sending the Netra API key there and crashing the app
-    // with an unhandled rejection if the host is unreachable (JS-PERF-001).
+    // endpoint is set, sending the Netra API key there, and a failure is an
+    // unhandled rejection. Set here, it also wins over TRACELOOP_SYNC_ENABLED.
     traceloopSyncEnabled: false,
+    exporter: DISCARD,
   };
+  // Before Traceloop starts, so its own propagator is not registered.
+  installNetraPropagator();
 
-  // 1) Pick base exporter (Console fallback OR TrialAware(OTLP))
-  let exporter: SpanExporter;
-
-  if (!traceloopOptions.baseUrl || traceloopOptions.baseUrl == undefined) {
-    NetraLogger.notice("warn", MISSING_ENDPOINT_NOTICE);
-    exporter = new ConsoleSpanExporter();
-  } else {
-    const formattedEndpoint = config.formatOtlpEndpoint();
-
-    // In TS, we pass the config directly to our custom class
-    // because it handles the HTTP transport itself to catch the error body.
-    exporter = new TrialAwareOTLPExporter({
-      url: formattedEndpoint,
-      headers: config.headers,
-    });
-  }
-
-  // 2) Always attempt filtering (even for Console fallback)
-  //    The LocalFilteringSpanProcessor is instantiated below and its
-  //    blockedParentMap is injected into FilteringSpanExporter so the
-  //    two can share reparenting state without module-level globals.
-  const globalBlockedPatterns = config.blockedSpans ?? [];
-  const localFilteringSpanProcessor = new LocalFilteringSpanProcessor(globalBlockedPatterns);
-  const originalExporter = exporter;
-
+  const { createSpanProcessor, initialize, ALL_INSTRUMENTATION_LIBRARIES } = traceloop;
   try {
-    exporter = new FilteringSpanExporter(
-      exporter,
-      globalBlockedPatterns,
-      localFilteringSpanProcessor.blockedParentMap,
-    );
-  } catch {
-    exporter = originalExporter;
+    if (!traceloopStarted) {
+      const providerBefore = currentTracerProvider();
+      initialize(traceloopOptions);
+      traceloopStarted = true;
+      const providerAfter = currentTracerProvider();
+      if (providerAfter !== providerBefore) {
+        netraTracerProvider = providerAfter;
+        // Traceloop's processor with DISCARD.
+        processorList(providerAfter)?.splice(0);
+      }
+    }
+  } finally {
+    restoreTraceloopEnv();
   }
-
-  traceloopOptions.exporter = exporter;
-
-  initialize(traceloopOptions);
 
   if (instrumentModules.langchain) {
     patchTraceloopLangchainCallbackHandler();
@@ -527,17 +669,41 @@ export function initInstrumentations(
   }
   if (customInstrumentModules.langgraph) nameLanggraphToolSpans();
 
-  // ---- rest stays same ----
+  detachNetra();
   const tracerProvider = trace.getTracerProvider();
-  if (!config.traceContent) warnAboutOtherExporters(tracerProvider);
-
-  // Add custom span processors to the TracerProvider
-  // The Traceloop SDK creates a BasicTracerProvider internally
-  const effectiveProvider = addCustomSpanProcessors(
-    tracerProvider,
-    config,
-    resolvedRootNames,
-  );
+  const provider = currentTracerProvider();
+  let effectiveProvider: TracerProviderWithProcessors | null = null;
+  if (processorList(provider) || hasAddSpanProcessor(provider)) {
+    if (!config.traceContent) warnAboutOtherExporters(provider);
+    const localFiltering = new LocalFilteringSpanProcessor(config.blockedSpans ?? []);
+    const exportProcessor = createSpanProcessor({
+      exporter: createExporter(config, localFiltering),
+      disableBatch: config.disableBatch,
+      headers: {},
+      allowedInstrumentationLibraries: ALL_INSTRUMENTATION_LIBRARIES,
+    });
+    reportQueueDrops(exportProcessor, activeOtlpExporter);
+    const processors = createSpanProcessors(config, resolvedRootNames, localFiltering);
+    if (provider === netraTracerProvider) {
+      processors.unshift(exportProcessor);
+    } else {
+      // The app's provider. Its own exporters come first, and see Netra's attributes and scrubbing as well.
+      processors.push(exportProcessor);
+      NetraLogger.info(
+        "The app registered its own OpenTelemetry TracerProvider before Netra.init(), so Netra uses that one. " +
+          "Its resource and sampler stay as they are: appName and resourceAttributes have no effect.",
+      );
+    }
+    for (const processor of processors) addProcessor(provider, processor);
+    attached = { provider, processors };
+    effectiveProvider = provider as TracerProviderWithProcessors;
+  } else {
+    NetraLogger.notice(
+      "warn",
+      "Netra receives no spans, because the OpenTelemetry TracerProvider of this app can't take span processors. " +
+        "Fix: call Netra.init() before the code that registers it.",
+    );
+  }
 
   // Initialize custom instrumentations asynchronously
   // We use async initialization to ensure we get the same ES module instances
@@ -674,6 +840,12 @@ export function isOutboundHttpInstrumented(): boolean {
   return _httpInstrumentation !== null || _undiciInstrumentation !== null;
 }
 
+/** The endpoint for a log line. It can hold a user and password, or a token in its query. */
+function withoutCredentials(endpoint: string): string {
+  const url = parseEndpoint(endpoint);
+  return url ? `${url.protocol}//${url.host}${url.pathname}` : "(not a valid http or https URL)";
+}
+
 function initOpenTelemetryInstrumentations(
   config: Config,
   resolved: Set<NetraInstruments>,
@@ -688,7 +860,7 @@ function initOpenTelemetryInstrumentations(
       netraHost = new URL(config.otlpEndpoint).host;
     }
   } catch {
-    NetraLogger.debug(`OTEL_NODE_EXCLUDED_URLS: malformed otlpEndpoint '${config.otlpEndpoint}', skipping host-based exclusion`);
+    NetraLogger.debug("OTEL_NODE_EXCLUDED_URLS: the endpoint is not a valid URL, skipping host-based exclusion");
   }
 
   // Comma-separated regex patterns (unanchored search). Precompiled once;
@@ -824,14 +996,9 @@ let warnedAboutOtherExporters = false;
  * app added to the same provider earlier reads spans directly, so tell the
  * developer once that it may still get content.
  */
-function warnAboutOtherExporters(tracerProvider: ReturnType<typeof trace.getTracerProvider>): void {
+function warnAboutOtherExporters(provider: unknown): void {
   if (warnedAboutOtherExporters) return;
-  // OpenTelemetry has no public way to list a provider's processors or their exporters.
-  const proxy = tracerProvider as { getDelegate?(): unknown };
-  const provider = (proxy.getDelegate?.() ?? tracerProvider) as {
-    _activeSpanProcessor?: { _spanProcessors?: Array<{ _exporter?: unknown }> };
-  };
-  const processors = provider._activeSpanProcessor?._spanProcessors ?? [];
+  const processors = (processorList(provider) ?? []) as Array<{ _exporter?: unknown }>;
   const hasOtherExporter = processors.some(
     ({ _exporter }) => _exporter !== undefined && !(_exporter instanceof FilteringSpanExporter),
   );
@@ -843,163 +1010,121 @@ function warnAboutOtherExporters(tracerProvider: ReturnType<typeof trace.getTrac
   );
 }
 
+/** A span of an OpenTelemetry 1 provider, with the fields that version 2 renamed. */
+function withVersion2Fields(span: ReadableSpan): ReadableSpan {
+  if (span.instrumentationScope) return span;
+  const { instrumentationLibrary, parentSpanId } = span as unknown as { instrumentationLibrary: unknown; parentSpanId?: string };
+  return Object.create(span, {
+    instrumentationScope: { value: instrumentationLibrary },
+    parentSpanContext: { value: parentSpanId && { ...span.spanContext(), spanId: parentSpanId }, writable: true },
+  });
+}
+
+/** The exporter that sends to Netra, or prints spans when no endpoint is set. */
+function createExporter(config: Config, localFiltering: LocalFilteringSpanProcessor): SpanExporter {
+  activeOtlpExporter = config.otlpEndpoint
+    ? new TrialAwareOTLPExporter({ url: config.formatOtlpEndpoint(), headers: config.headers })
+    : undefined;
+  const exporter = new FilteringSpanExporter(
+    activeOtlpExporter ?? new ConsoleSpanExporter(),
+    config.blockedSpans ?? [],
+    // The same map the processor fills, so children of blocked spans get a new parent.
+    localFiltering.blockedParentMap,
+  );
+  const exportSpans = exporter.export.bind(exporter);
+  exporter.export = (spans, done) => exportSpans(spans.map(withVersion2Fields), done);
+  return exporter;
+}
+
 /**
- * Add custom span processors to the TracerProvider
- * These processors add session context, instrumentation metadata, and scrubbing
- *
- * Returns the effective TracerProvider that processors were added to.
+ * Netra's span processors: session context, instrumentation metadata, content
+ * rules and scrubbing.
  */
-function addCustomSpanProcessors(
-  tracerProvider: ReturnType<typeof trace.getTracerProvider>,
+function createSpanProcessors(
   config: Config,
   rootInstrumentNames: Set<string> | null,
-): TracerProviderWithProcessors | null {
-  try {
-    // The TracerProvider from Traceloop is a ProxyTracerProvider
-    // We need to find the actual provider with addSpanProcessor method
-    let provider: TracerProviderWithProcessors | null = null;
+  localFilteringSpanProcessor: LocalFilteringSpanProcessor,
+): SpanProcessor[] {
+  // ─── Processor registration order matters ───
+  //
+  // Processors that wrap span.setAttribute in onStart form an implicit call
+  // chain. The LAST registered wrapper is the OUTERMOST (first to intercept
+  // an external setAttribute call). The chain is:
+  //
+  //   External setAttribute call
+  //     → SpanIOProcessor (outermost: routes/assembles IO attributes)
+  //       → SerializationSpanProcessor (middle: serializes & truncates values)
+  //         → ScrubbingSpanProcessor (innermost: scrubs sensitive data)
+  //           → OTel original setAttribute
+  //
+  // Serialization runs before scrubbing so complex objects are converted to
+  // JSON strings first, allowing the regex-based scrubber to detect sensitive
+  // patterns in the serialized text. When SpanIOProcessor assembles a derived
+  // value (e.g. combined `input` JSON) and writes it via its saved `original`
+  // reference, that reference points to the Serialization wrapper — so
+  // assembled values still get serialized, scrubbed, and stored.
+  //
+  // Processors that only CALL setAttribute (not wrap) must be registered AFTER
+  // all wrapping processors so their writes flow through the full chain.
 
-    // Try to access the delegate/underlying provider
-    const providerAny = tracerProvider as any;
+  const processors: SpanProcessor[] = [];
+  const register = (processor: SpanProcessor) => processors.push(processor);
 
-    // Check if it's a ProxyTracerProvider with a delegate
-    if (
-      providerAny._delegate &&
-      typeof providerAny._delegate.addSpanProcessor === "function"
-    ) {
-      provider = providerAny._delegate as TracerProviderWithProcessors;
-    }
-    // Check if it has getDelegate method
-    else if (typeof providerAny.getDelegate === "function") {
-      const delegate = providerAny.getDelegate();
-      if (delegate) {
-        if (typeof delegate.addSpanProcessor === "function") {
-          provider = delegate as TracerProviderWithProcessors;
-        } else if (
-          delegate._activeSpanProcessor &&
-          delegate._activeSpanProcessor.constructor.name ===
-            "MultiSpanProcessor" &&
-          Array.isArray(delegate._activeSpanProcessor._spanProcessors)
-        ) {
-          // Fallback for OTel SDKs where addSpanProcessor is removed/protected
-          // and MultiSpanProcessor is used (e.g. created by Traceloop)
-          provider = {
-            addSpanProcessor: (processor: SpanProcessor) => {
-              delegate._activeSpanProcessor._spanProcessors.push(processor);
-            },
-            getTracer: (name: string, version?: string) => {
-              return delegate.getTracer(name, version);
-            },
-          } as TracerProviderWithProcessors;
-        }
-      }
-    }
-    // Check if it directly has addSpanProcessor
-    else if (typeof providerAny.addSpanProcessor === "function") {
-      provider = providerAny as TracerProviderWithProcessors;
-    }
-    // Try accessing via global registry (NodeTracerProvider stores itself)
-    else {
-      try {
-        // Try to get the active provider from the SDK
-        const { NodeTracerProvider } = require("@opentelemetry/sdk-trace-node");
-        // The provider might be accessible via other means
-      } catch {
-        // SDK not available
-      }
-    }
+  // 0. Local Filtering Span Processor - filters spans based on local
+  //    context. The same instance whose map the exporter reads.
+  register(localFilteringSpanProcessor);
 
-    if (!provider) {
-      NetraLogger.debug(
-        "Could not access TracerProvider for adding span processors. " +
-          "Session context will still be propagated via baggage.",
-      );
-      return null;
-    }
-
-    // ─── Processor registration order matters ───
-    //
-    // Processors that wrap span.setAttribute in onStart form an implicit call
-    // chain. The LAST registered wrapper is the OUTERMOST (first to intercept
-    // an external setAttribute call). The chain is:
-    //
-    //   External setAttribute call
-    //     → SpanIOProcessor (outermost: routes/assembles IO attributes)
-    //       → SerializationSpanProcessor (middle: serializes & truncates values)
-    //         → ScrubbingSpanProcessor (innermost: scrubs sensitive data)
-    //           → OTel original setAttribute
-    //
-    // Serialization runs before scrubbing so complex objects are converted to
-    // JSON strings first, allowing the regex-based scrubber to detect sensitive
-    // patterns in the serialized text. When SpanIOProcessor assembles a derived
-    // value (e.g. combined `input` JSON) and writes it via its saved `original`
-    // reference, that reference points to the Serialization wrapper — so
-    // assembled values still get serialized, scrubbed, and stored.
-    //
-    // Processors that only CALL setAttribute (not wrap) must be registered AFTER
-    // all wrapping processors so their writes flow through the full chain.
-
-    // 0. Local Filtering Span Processor - filters spans based on local context
-    const localFilteringSpanProcessor = new LocalFilteringSpanProcessor();
-    provider.addSpanProcessor(localFilteringSpanProcessor);
-
-    // 0.5. Root Instrument Filter Processor - blocks root spans from non-allowed instrumentations
-    if (rootInstrumentNames !== null) {
-      const rootFilterProcessor = new RootInstrumentFilterProcessor(
-        rootInstrumentNames,
-      );
-      provider.addSpanProcessor(rootFilterProcessor);
-    }
-
-    // 1. Scrubbing Span Processor (wraps setAttribute — innermost layer)
-    //    Scrubs sensitive data from already-serialized string values just
-    //    before they reach OTel storage.
-    if (config.enableScrubbing) {
-      const scrubbingProcessor = new ScrubbingSpanProcessor();
-      provider.addSpanProcessor(scrubbingProcessor);
-    }
-
-    // 2. Serialization Span Processor (wraps setAttribute — middle layer)
-    //    Serializes objects to JSON strings and truncates values at write time.
-    //    Runs before scrubbing so the scrubber receives string values.
-    const serializationProcessor = new SerializationSpanProcessor();
-    provider.addSpanProcessor(serializationProcessor);
-
-    // 3. Span I/O Processor (wraps setAttribute — outermost layer)
-    //    Routes IO-related attributes, assembles input/output from gen_ai.*
-    //    and traceloop.* keys. Assembled values flow through serialize → scrub.
-    const spanIOProcessor = new SpanIOProcessor(config.traceContent);
-    provider.addSpanProcessor(spanIOProcessor);
-
-    // 4. Instrumentation Span Processor - tags instrumentation name.
-    //    Runs AFTER wrappers are in place so its setAttribute calls flow
-    //    through the full chain.
-    const instrumentationProcessor = new InstrumentationSpanProcessor();
-    provider.addSpanProcessor(instrumentationProcessor);
-
-    // 5. Session Span Processor - adds session context (session_id, user_id, etc.)
-    //    Runs AFTER wrappers so session attributes flow through scrub→serialize.
-    const sessionProcessor = new SessionSpanProcessor(config.environment);
-    provider.addSpanProcessor(sessionProcessor);
-
-    // 6. LLM Trace Identifier Span Processor - marks root spans containing LLM calls.
-    //    Uses setAttribute on root span in onEnd (root span is still recording).
-    const llmTraceProcessor = new LlmTraceIdentifierSpanProcessor();
-    provider.addSpanProcessor(llmTraceProcessor);
-
-    // 7. Root Span Processor - tracks root span per trace.
-    //    Registered AFTER LlmTraceIdentifierSpanProcessor so onEnd cleanup
-    //    runs after LLM annotation is complete.
-    const rootSpanProcessor = new RootSpanProcessor();
-    provider.addSpanProcessor(rootSpanProcessor);
-
-    NetraLogger.debug("Custom span processors registered successfully");
-
-    return provider;
-  } catch (e) {
-    NetraLogger.debug("Failed to add custom span processors:", e);
-    return null;
+  // 0.5. Root Instrument Filter Processor - blocks root spans from non-allowed instrumentations
+  if (rootInstrumentNames !== null) {
+    const rootFilterProcessor = new RootInstrumentFilterProcessor(
+      rootInstrumentNames,
+    );
+    register(rootFilterProcessor);
   }
+
+  // 1. Scrubbing Span Processor (wraps setAttribute — innermost layer)
+  //    Scrubs sensitive data from already-serialized string values just
+  //    before they reach OTel storage.
+  if (config.enableScrubbing) {
+    const scrubbingProcessor = new ScrubbingSpanProcessor();
+    register(scrubbingProcessor);
+  }
+
+  // 2. Serialization Span Processor (wraps setAttribute — middle layer)
+  //    Serializes objects to JSON strings and truncates values at write time.
+  //    Runs before scrubbing so the scrubber receives string values.
+  const serializationProcessor = new SerializationSpanProcessor();
+  register(serializationProcessor);
+
+  // 3. Span I/O Processor (wraps setAttribute — outermost layer)
+  //    Routes IO-related attributes, assembles input/output from gen_ai.*
+  //    and traceloop.* keys. Assembled values flow through serialize → scrub.
+  const spanIOProcessor = new SpanIOProcessor(config.traceContent);
+  register(spanIOProcessor);
+
+  // 4. Instrumentation Span Processor - tags instrumentation name.
+  //    Runs AFTER wrappers are in place so its setAttribute calls flow
+  //    through the full chain.
+  const instrumentationProcessor = new InstrumentationSpanProcessor();
+  register(instrumentationProcessor);
+
+  // 5. Session Span Processor - adds session context (session_id, user_id, etc.)
+  //    Runs AFTER wrappers so session attributes flow through scrub→serialize.
+  const sessionProcessor = new SessionSpanProcessor(config.environment);
+  register(sessionProcessor);
+
+  // 6. LLM Trace Identifier Span Processor - marks root spans containing LLM calls.
+  //    Uses setAttribute on root span in onEnd (root span is still recording).
+  const llmTraceProcessor = new LlmTraceIdentifierSpanProcessor();
+  register(llmTraceProcessor);
+
+  // 7. Root Span Processor - tracks root span per trace.
+  //    Registered AFTER LlmTraceIdentifierSpanProcessor so onEnd cleanup
+  //    runs after LLM annotation is complete.
+  const rootSpanProcessor = new RootSpanProcessor();
+  register(rootSpanProcessor);
+
+  return processors;
 }
 
 /**

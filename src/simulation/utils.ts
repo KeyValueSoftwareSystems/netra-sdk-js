@@ -1,7 +1,15 @@
 import axios from "axios";
 import { createLimit, LimitFunction } from "../utils/concurrency-limit";
 import { NetraLogger } from "../netraLogger";
+import {
+    assertSafeDownloadUrl,
+    DownloadAgents,
+    DownloadRefusedError,
+    MAX_DOWNLOAD_REDIRECTS,
+    maxDownloadBytes,
+} from "./download-guard";
 import { FileData, ProcessedFile, TaskResult } from "./models";
+import { createPrivateAxios, MAX_TIMER_MS } from "./private-axios";
 import { BaseTask } from "./task";
 
 
@@ -26,11 +34,13 @@ export function formatTraceId(traceId: number): string {
  *
  * @param datasetId - The dataset identifier to validate
  * @param task - The task function to validate
+ * @param maxTurns - The turn limit to validate
  * @returns True if inputs are valid, false otherwise
  */
 export function validateSimulationInputs(
     datasetId: string,
     task: BaseTask,
+    maxTurns: number,
 ): boolean {
     if (!datasetId) {
         NetraLogger.notice("error", `${LOG_PREFIX}: dataset_id is required`);
@@ -38,6 +48,10 @@ export function validateSimulationInputs(
     }
     if (!(task instanceof BaseTask)) {
         NetraLogger.notice("error", `${LOG_PREFIX}: task must be a BaseTask instance`);
+        return false;
+    }
+    if (!Number.isInteger(maxTurns) || maxTurns <= 0) {
+        NetraLogger.notice("error", `${LOG_PREFIX}: maxTurns must be a positive whole number, got ${maxTurns}`);
         return false;
     }
     return true;
@@ -73,12 +87,91 @@ function _getFileDownloadTimeout(): number {
 }
 
 /**
+ * Sends no headers of its own beyond axios' `User-Agent` and `Accept-Encoding`.
+ * A function, because creating the client on import would break an app whose
+ * tests mock axios.
+ */
+const createDownloadClient = () =>
+    createPrivateAxios({
+        responseType: "arraybuffer",
+        // Redirects are followed by hand, because each target needs a DNS check first.
+        maxRedirects: 0,
+        validateStatus: (status) => status >= 200 && status < 400,
+        transformResponse: [],
+    });
+
+/**
+ * Download a URL, following at most {@link MAX_DOWNLOAD_REDIRECTS} redirects.
+ * Every target is checked before the request, and by the agents again when the
+ * socket connects.
+ */
+async function _download(downloadUrl: string, signal: AbortSignal): Promise<Buffer> {
+    const downloadClient = createDownloadClient();
+    const agents = new DownloadAgents();
+    try {
+        let url = await assertSafeDownloadUrl(downloadUrl);
+        for (let redirects = 0; ; redirects++) {
+            agents.addTarget(url);
+            const response = await downloadClient.get<Buffer>(url.href, {
+                signal,
+                maxContentLength: maxDownloadBytes(),
+                httpAgent: agents.httpAgent,
+                httpsAgent: agents.httpsAgent,
+            });
+            if (response.status < 300) return response.data;
+
+            const location: unknown = response.headers.location;
+            if (typeof location !== "string") throw new Error(`HTTP ${response.status}`);
+            if (redirects === MAX_DOWNLOAD_REDIRECTS) {
+                throw new Error(`more than ${MAX_DOWNLOAD_REDIRECTS} redirects`);
+            }
+            url = await assertSafeDownloadUrl(resolveLocation(location, url));
+        }
+    } finally {
+        agents.destroy();
+    }
+}
+
+function resolveLocation(location: string, from: URL): string {
+    try {
+        return new URL(location, from).href;
+    } catch {
+        // Not the original error: its `input` holds the whole URL.
+        throw new Error("redirect target is not a valid URL");
+    }
+}
+
+/**
+ * What to tell Netra about a failed download. Network errors are reduced to
+ * their code, because their text names addresses of the app's network.
+ */
+function _failureReason(error: unknown): string {
+    if (axios.isAxiosError(error)) {
+        if (error.response) return `HTTP ${error.response.status}`;
+        // A Node error comes wrapped, as the cause. axios' own errors have no
+        // cause, and their messages name no address.
+        if (error.code && error.cause) return error.code;
+    }
+    return error instanceof Error ? error.message : String(error);
+}
+
+/** What the local log says on top of the reason, if there is more to say. */
+function _failureDetail(error: unknown, reason: string): string {
+    if (!(error instanceof Error)) return "";
+    // A refusal by the agents arrives wrapped in an AxiosError.
+    const cause = axios.isAxiosError(error) ? error.cause : undefined;
+    const refusal = [error, cause].find((e) => e instanceof DownloadRefusedError);
+    const detail = refusal ? refusal.detail : error.message;
+    return detail === reason ? "" : ` (${detail})`;
+}
+
+/**
  * Download a single file from its pre-signed URL and base64-encode the content.
  *
  * @param fileData - Metadata with the download URL
- * @param timeoutMs - Request timeout in milliseconds
- * @param signal - AbortSignal to cancel the download if another file in the
- *                 batch fails
+ * @param timeoutMs - Time limit for the whole download: DNS check, redirects and body
+ * @param batchSignal - AbortSignal to cancel the download if another file in
+ *                      the batch fails
  * @returns ProcessedFile with base64-encoded data
  * @throws Error if the download fails, with contextual information about which
  *         file failed and the HTTP status (if available)
@@ -86,21 +179,30 @@ function _getFileDownloadTimeout(): number {
 async function _downloadSingleFile(
     fileData: FileData,
     timeoutMs: number,
-    signal?: AbortSignal,
+    batchSignal: AbortSignal,
 ): Promise<ProcessedFile> {
-    try {
-        const response = await axios.get(fileData.downloadUrl, {
-            responseType: "arraybuffer",
-            timeout: timeoutMs,
-            signal,
-        });
+    // One controller for both, as AbortSignal.any() needs Node 20.
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (batchSignal.aborted) cancel();
+    batchSignal.addEventListener("abort", cancel, { once: true });
 
-        const encoded = Buffer.from(response.data).toString("base64");
+    // The race ends a DNS lookup too, which can't be aborted.
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`timed out after ${timeoutMs / 1000}s (NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT)`));
+            cancel();
+        }, Math.min(timeoutMs, MAX_TIMER_MS));
+    });
+
+    try {
+        const content = await Promise.race([_download(fileData.downloadUrl, controller.signal), timeout]);
         return {
             fileName: fileData.fileName,
             contentType: fileData.contentType,
             description: fileData.description,
-            data: encoded,
+            data: content.toString("base64"),
         };
     } catch (error) {
         if (axios.isCancel(error)) {
@@ -109,18 +211,17 @@ async function _downloadSingleFile(
             );
         }
 
-        const status = axios.isAxiosError(error) ? error.response?.status : undefined;
-        const reason = status
-            ? `HTTP ${status}`
-            : (error instanceof Error ? error.message : String(error));
-
+        const reason = _failureReason(error);
         NetraLogger.notice("error",
-            `${LOG_PREFIX}: Failed to download file '${fileData.fileName}': ${reason}`,
+            `${LOG_PREFIX}: Failed to download file '${fileData.fileName}': ${reason}${_failureDetail(error, reason)}`,
         );
 
         throw new Error(
             `Failed to download file '${fileData.fileName}': ${reason}`,
         );
+    } finally {
+        clearTimeout(timer);
+        batchSignal.removeEventListener("abort", cancel);
     }
 }
 

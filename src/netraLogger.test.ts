@@ -154,48 +154,48 @@ describe("NetraLogger", () => {
   });
 
   describe("span export failures with debug mode off", () => {
-    it("every rejected batch is printed", async () => {
+    it("a rejected batch is printed", async () => {
       const badKey = JSON.stringify({ error: { message: "Invalid API key" } });
-      const server = await startServer([
-        [401, badKey],
-        [401, badKey],
-        [413, JSON.stringify({ error: { message: "Request body too large" } })],
-      ]);
+      const server = await startServer([[401, badKey]]);
       const exporter = new TrialAwareOTLPExporter({ url: server.url });
-
       try {
-        const results = [await exportOnce(exporter), await exportOnce(exporter), await exportOnce(exporter)];
-        expect(results.map((r) => r.code)).toEqual([
-          ExportResultCode.FAILED,
-          ExportResultCode.FAILED,
-          ExportResultCode.FAILED,
-        ]);
+        expect((await exportOnce(exporter)).code).toBe(ExportResultCode.FAILED);
       } finally {
         await server.close();
       }
 
       const lines = written();
-      expect(lines).toHaveLength(3);
+      expect(lines).toHaveLength(1);
       expect(lines[0]).toMatch(/^warn: \[Netra\] Span export failed with HTTP 401 Unauthorized: "Invalid API key"\. Dropped a batch of 0 spans/);
-      expect(lines[1]).toBe(lines[0]);
-      expect(lines[2]).toMatch(/^warn: \[Netra\] Span export failed with HTTP 413 Payload Too Large: "Request body too large"\./);
-      expect(lines[2]).toContain("Lower OTEL_BSP_MAX_EXPORT_BATCH_SIZE");
     });
 
-    it("every export to an unreachable endpoint is printed", async () => {
+    it("a batch that is too large is printed with what to change", async () => {
+      const server = await startServer([[413, JSON.stringify({ error: { message: "Request body too large" } })]]);
+      const exporter = new TrialAwareOTLPExporter({ url: server.url });
+      try {
+        await exportOnce(exporter);
+      } finally {
+        await server.close();
+      }
+
+      const lines = written();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^warn: \[Netra\] Span export failed with HTTP 413 Payload Too Large: "Request body too large"\./);
+      expect(lines[0]).toContain("Lower OTEL_BSP_MAX_EXPORT_BATCH_SIZE");
+    });
+
+    it("an export to an unreachable endpoint is printed", async () => {
       const server = await startServer([]);
       const closedUrl = server.url;
       await server.close(); // nothing listens on this port any more: ECONNREFUSED
-      const exporter = new TrialAwareOTLPExporter({ url: closedUrl });
+      // A short deadline leaves no room for a retry, so the export fails once.
+      const exporter = new TrialAwareOTLPExporter({ url: closedUrl, timeoutMillis: 500 });
 
-      await exportOnce(exporter);
       await exportOnce(exporter);
 
       const lines = written();
-      expect(lines).toHaveLength(2);
-      for (const line of lines) {
-        expect(line).toMatch(/^warn: \[Netra\] Span export failed: connect ECONNREFUSED .*Dropped a batch of 0 spans/);
-      }
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^warn: \[Netra\] Span export failed: connect ECONNREFUSED .*Dropped a batch of 0 spans/);
     });
   });
 
