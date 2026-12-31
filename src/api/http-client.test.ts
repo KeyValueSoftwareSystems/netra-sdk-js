@@ -144,6 +144,52 @@ describe("API call limits", () => {
     expect(loggedText()).toContain("timed out after 0.3s");
   }, 5000);
 
+  describe("dataset that takes long to arrive", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** Answers every request with a body that is complete after `seconds`. */
+    function stubSlowBody(seconds: number) {
+      vi.stubGlobal("fetch", async (_url: string, init: RequestInit) =>
+        new Response(
+          new ReadableStream({
+            start(body) {
+              const timer = setTimeout(() => {
+                body.enqueue(new TextEncoder().encode(JSON.stringify({ data: [datasetItem] })));
+                body.close();
+              }, seconds * 1000);
+              init.signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                body.error(init.signal?.reason);
+              });
+            },
+          }),
+        ),
+      );
+    }
+
+    it.each([
+      { seconds: 55, setting: undefined, items: 1 },
+      { seconds: 65, setting: undefined, items: 0 },
+      { seconds: 6, setting: "5", items: 0 },
+      { seconds: 65, setting: "70", items: 1 },
+    ])("$seconds s with NETRA_EVALUATION_TIMEOUT $setting: $items items", async ({ seconds, setting, items }) => {
+      vi.stubEnv("NETRA_EVALUATION_TIMEOUT", setting);
+      stubSlowBody(seconds);
+      const dataset = getDataset("http://netra.test");
+      await vi.advanceTimersByTimeAsync(seconds * 1000);
+      expect((await dataset)?.items).toHaveLength(items);
+    });
+
+    it("keeps the 10 s default for other evaluation calls", async () => {
+      stubSlowBody(11);
+      const results = new Evaluation(configFor("http://netra.test")).getRunResults("run-1");
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await results).toBeNull();
+      expect(loggedText()).toContain("timed out after 10s");
+    });
+  });
+
   it("covers all attempts with one time limit", async () => {
     vi.stubEnv("NETRA_EVALUATION_TIMEOUT", "0.3");
     const api = await serve((_request, res) => sendJson(res, null, 503));
@@ -226,5 +272,15 @@ describe("API calls with an endpoint that is not a URL", () => {
     expect(await new Evaluation(config).getDataset("d1")).toEqual({ items: [] });
     expect(loggedText()).toContain("NETRA_OTLP_ENDPOINT");
     expect(loggedText()).not.toContain("not a url");
+  });
+});
+
+describe("API calls with credentials in the endpoint", () => {
+  it("fail without printing them", async () => {
+    const config = configFor("http://user:hunter2@127.0.0.1:9");
+    expect(await new Prompts(config).getPrompt({ name: "p" })).toBeNull();
+    expect(await new Evaluation(config).getDataset("d1")).toEqual({ items: [] });
+    expect(loggedText()).toContain("NETRA_OTLP_ENDPOINT");
+    expect(loggedText()).not.toContain("hunter2");
   });
 });

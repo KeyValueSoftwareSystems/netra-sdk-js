@@ -108,7 +108,7 @@ export class NetraHttpClient {
     return headers;
   }
 
-  private getTimeout(envVar: string, defaultValue: number): number {
+  protected getTimeout(envVar: string, defaultValue: number): number {
     const envValue = process.env[envVar];
     if (!envValue) {
       return defaultValue;
@@ -146,7 +146,8 @@ export class NetraHttpClient {
 
   async get<T = any>(
     path: string | null,
-    params?: Record<string, string | number | undefined>
+    params?: Record<string, string | number | undefined>,
+    timeoutSeconds: number = this.timeout,
   ): Promise<HttpResponse<T>> {
     if (!this.initialized) {
       NetraLogger.notice("error", "netra: HTTP client is not initialized");
@@ -166,7 +167,7 @@ export class NetraHttpClient {
         });
       }
 
-      return await this.request<T>("GET", url);
+      return await this.request<T>("GET", url, undefined, timeoutSeconds);
     } catch (error) {
       NetraLogger.notice("error", `netra: GET ${path} failed:`, error);
       return { data: {} as T, status: 0, ok: false };
@@ -194,27 +195,40 @@ export class NetraHttpClient {
     }
   }
 
-  /** The value is left out of the message, because an endpoint can hold credentials. */
+  /**
+   * The value is left out of the messages, because an endpoint can hold
+   * credentials. `fetch` refuses such a URL with an error that prints it.
+   */
   private resolveUrl(path: string): URL {
+    let url: URL;
     try {
-      return new URL(path, this.baseUrl);
+      url = new URL(path, this.baseUrl);
     } catch {
       throw new Error("the API URL is not valid; check NETRA_OTLP_ENDPOINT");
     }
+    if (url.username || url.password) {
+      throw new Error("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
+    }
+    return url;
   }
 
   /**
-   * One API call within `this.timeout` seconds, including retries, redirects
+   * One API call within `timeoutSeconds`, including retries, redirects
    * and reading the body. A GET is retried after a network error and after
    * 429, 502, 503 and 504. A POST is not, since it may not be idempotent.
    */
-  private async request<T>(method: "GET" | "POST", url: URL, body?: string): Promise<HttpResponse<T>> {
-    const deadline = Date.now() + this.timeout * 1000;
+  private async request<T>(
+    method: "GET" | "POST",
+    url: URL,
+    body: string | undefined,
+    timeoutSeconds: number = this.timeout,
+  ): Promise<HttpResponse<T>> {
+    const deadline = Date.now() + timeoutSeconds * 1000;
     const maxAttempts = method === "GET" ? MAX_GET_ATTEMPTS : 1;
     const controller = new AbortController();
     const timeoutId = setTimeout(
-      () => controller.abort(new DOMException(`timed out after ${this.timeout}s`, "AbortError")),
-      this.timeout * 1000,
+      () => controller.abort(new DOMException(`timed out after ${timeoutSeconds}s`, "AbortError")),
+      timeoutSeconds * 1000,
     );
 
     try {
