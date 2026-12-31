@@ -2,6 +2,8 @@ import { TracerProvider } from "@opentelemetry/api";
 
 export type AnthropicRequestType = "chat" | "beta" | "batches";
 
+export const ANTHROPIC_INSTRUMENTATION_NAME = "netra.instrumentation.anthropic";
+
 export const SPAN_NAMES = {
   CHAT: "anthropic.chat",
   STREAM: "anthropic.stream",

@@ -150,6 +150,13 @@ export class FilteringSpanExporter implements SpanExporter {
     this.exporter.export(survivingSpans, resultCallback);
   }
 
+  /** Whether the name, local or root-instrument rules drop `span`, judged on its own. */
+  isDropped(span: ReadableSpan): boolean {
+    const blockedByName = this.findSpansBlockedByName([span]);
+    if (blockedByName.size > 0) return true;
+    return findRootSpansBlocked([span]).rootConnectedIds.has(span.spanContext().spanId);
+  }
+
   shutdown(): Promise<void> {
     this.rememberedBlockedParentMap.clear();
     this.localPatternCache.clear();

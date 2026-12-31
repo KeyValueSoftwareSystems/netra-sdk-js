@@ -18,6 +18,7 @@ import {
 } from "../config";
 import { NetraLogger } from "../netraLogger";
 import {
+  AnthropicSdkUsageProcessor,
   InstrumentationSpanProcessor,
   LlmTraceIdentifierSpanProcessor,
   RootSpanProcessor,
@@ -446,13 +447,15 @@ export function initInstrumentations(
   const globalBlockedPatterns = config.blockedSpans ?? [];
   const localFilteringSpanProcessor = new LocalFilteringSpanProcessor(globalBlockedPatterns);
   const originalExporter = exporter;
+  let filteringExporter: FilteringSpanExporter | null = null;
 
   try {
-    exporter = new FilteringSpanExporter(
+    filteringExporter = new FilteringSpanExporter(
       exporter,
       globalBlockedPatterns,
       localFilteringSpanProcessor.blockedParentMap,
     );
+    exporter = filteringExporter;
   } catch {
     exporter = originalExporter;
   }
@@ -476,6 +479,7 @@ export function initInstrumentations(
     tracerProvider,
     config,
     resolvedRootNames,
+    filteringExporter,
   );
 
   // Initialize custom instrumentations asynchronously
@@ -760,6 +764,7 @@ function addCustomSpanProcessors(
   tracerProvider: ReturnType<typeof trace.getTracerProvider>,
   config: Config,
   rootInstrumentNames: Set<string> | null,
+  filteringExporter: FilteringSpanExporter | null,
 ): TracerProviderWithProcessors | null {
   try {
     // The TracerProvider from Traceloop is a ProxyTracerProvider
@@ -883,6 +888,15 @@ function addCustomSpanProcessors(
     //    through the full chain.
     const instrumentationProcessor = new InstrumentationSpanProcessor();
     provider.addSpanProcessor(instrumentationProcessor);
+
+    // 4.5. Anthropic SDK Usage Processor - counts a call once when
+    //      @anthropic-ai/sdk emits its own span for it. Wraps setAttribute on
+    //      those spans, outside every other wrapper, so usage it puts back
+    //      still flows through the full chain.
+    const anthropicSdkUsageProcessor = new AnthropicSdkUsageProcessor(
+      (span) => filteringExporter?.isDropped(span) ?? false,
+    );
+    provider.addSpanProcessor(anthropicSdkUsageProcessor);
 
     // 5. Session Span Processor - adds session context (session_id, user_id, etc.)
     //    Runs AFTER wrappers so session attributes flow through scrub→serialize.
