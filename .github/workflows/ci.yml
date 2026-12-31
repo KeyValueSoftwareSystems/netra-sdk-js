@@ -1,8 +1,7 @@
 name: CI
 
-# Type-checks, tests and builds every change, and checks that the CommonJS
-# build loads with require() on the oldest Node versions `engines` allows
-# (JS-SEC-020, JS-SEC-026, JS-PERF-004).
+# Type-checks, tests and builds every change, and loads the CommonJS build on the
+# oldest Node versions `engines` allows (JS-SEC-020, JS-SEC-026, JS-PERF-004).
 
 on:
   pull_request:
@@ -12,9 +11,10 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels its older run. Every push to dev and main runs to the end.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -26,56 +26,66 @@ jobs:
       matrix:
         node: [20, 22, 24]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npx tsc --noEmit -p .
-      - run: npx vitest run
+      - run: npx tsc --noEmit
+      - run: npm test
+        env:
+          # No test may contact Netra's or Traceloop's servers: a fake key, a closed
+          # local port, and Traceloop's prompt sync (api.traceloop.com) turned off.
+          NETRA_API_KEY: fake-key
+          NETRA_OTLP_ENDPOINT: http://127.0.0.1:9
+          TRACELOOP_SYNC_ENABLED: "false"
       - run: npm run build
-      - name: Upload build
-        if: matrix.node == 22
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist
-          retention-days: 1
 
   require-cjs:
     name: require() on Node ${{ matrix.node }}
-    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        # Versions without require(esm): an ESM-only runtime dependency makes
-        # require("netra-sdk") throw ERR_REQUIRE_ESM here.
+        # These versions can't require() an ES module, so a runtime dependency
+        # that has no CommonJS build fails here with ERR_REQUIRE_ESM.
         node: ["18", "20.18.0", "22.11.0"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The build tools need a newer Node than the ones checked here.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
-      - run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-      - run: node -e "const { Netra } = require('./dist/index.cjs'); if (typeof Netra?.init !== 'function') process.exit(1); console.log('require() ok')"
+          package-manager-cache: false
+      # Only what an app that installs the SDK gets.
+      - run: npm prune --omit=dev --ignore-scripts
+      - run: node .github/scripts/check-require.cjs
 
   audit:
     name: npm audit (production dependencies)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Reported, not blocking: some advisories come in through
-    # @traceloop/node-server-sdk with no fix available yet (JS-SEC-019).
+    # Reports without blocking: some advisories come in through
+    # the dependencies of @traceloop/node-server-sdk (JS-SEC-019).
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
       - run: npm audit --omit=dev --audit-level=high

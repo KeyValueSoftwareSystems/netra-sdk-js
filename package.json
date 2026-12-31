@@ -19,8 +19,7 @@
     }
   },
   "files": [
-    "dist",
-    "!dist/**/*.map"
+    "dist"
   ],
   "scripts": {
     "build": "tsup",
