@@ -161,6 +161,45 @@ describe("usage of an Anthropic call that the Anthropic SDK also traces", () => 
     expect(countedSpans()).toEqual([[ANTHROPIC_SDK_SPAN, 5, 2]]);
   });
 
+  // On both paths the usage comes from the SDK's span, whose input tokens already
+  // include the cached ones, so they must not be added again.
+  it.each<[string, string, () => Promise<unknown>]>([
+    [
+      "messages.stream, finalText()",
+      "anthropic.stream",
+      () => client.messages.stream(PARAMS).finalText(),
+    ],
+    [
+      "messages.create with stream: true, withResponse()",
+      ANTHROPIC_SDK_SPAN,
+      async () => {
+        const { data } = await client.messages.create({ ...PARAMS, stream: true }).withResponse();
+        await drain(data);
+      },
+    ],
+  ])("includes cached tokens once for %s", async (_label, countedSpanName, call) => {
+    const usage = {
+      input_tokens: 100,
+      cache_read_input_tokens: 30,
+      cache_creation_input_tokens: 7,
+      output_tokens: 1,
+    };
+    const events = EVENTS.map(({ event, data }) =>
+      event === "message_start"
+        ? { event, data: { ...data, message: { ...MESSAGE, content: [], stop_reason: null, usage } } }
+        : { event, data },
+    );
+    server.handle((_req, res) => sendSSE(res, events));
+    onTestFinished(() => server.handle(respond));
+    await run(call);
+
+    await vi.waitFor(() => expect(countedSpans()).toEqual([[countedSpanName, 137, 2]]));
+    expect(exported.find(({ name }) => name === countedSpanName)?.attributes).toMatchObject({
+      "gen_ai.usage.cache_read.input_tokens": 30,
+      "gen_ai.usage.cache_creation.input_tokens": 7,
+    });
+  });
+
   const createStream = () => client.messages.create({ ...PARAMS, stream: true });
   const messageStream = async () => client.messages.stream(PARAMS);
 
