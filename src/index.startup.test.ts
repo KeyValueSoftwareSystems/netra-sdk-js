@@ -93,6 +93,17 @@ it.each([["batches", "1", 20_000], ["each span at once", "", 2_000]])(
   60_000,
 );
 
+it.each([["each span at once", ""], ["batches", "1"]])(
+  "spans that end during shutdown() reach a slow, healthy endpoint, and no loss is reported, exporting %s",
+  (_label, BATCH) => {
+    const { result, stderr } = run(bundleFixture("spans-during-shutdown", outDir.path), [], { BATCH });
+    expect(result.ended).toBeGreaterThan(20);
+    expect(result.received).toBe(result.ended);
+    expect(stderr).not.toContain("lost");
+  },
+  60_000,
+);
+
 // C-AC10
 it.each([["each span at once", ""], ["batches", "1"]])(
   "the process ends within 7 s of shutdown() when the endpoint hangs, exporting %s",

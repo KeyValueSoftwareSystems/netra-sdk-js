@@ -2,7 +2,7 @@
  * Instrumentation setup for Netra SDK
  */
 
-import { context, propagation, TextMapPropagator, trace, TraceFlags } from "@opentelemetry/api";
+import { context, propagation, TextMapPropagator, trace } from "@opentelemetry/api";
 import {
   ConsoleSpanExporter,
   ReadableSpan,
@@ -126,28 +126,34 @@ async function importTraceloop(): Promise<Traceloop | undefined> {
 /** The OTLP exporter of the current init, if one was created. */
 let activeOtlpExporter: TrialAwareOTLPExporter | undefined;
 
-/** Counts the spans between the processor that queues them and the exporter: its full queue drops spans without a word. */
-let queuedSpans = 0;
-
 /** Wait for the span uploads that are sending or queued. */
 export async function settlePendingExports(): Promise<void> {
   await activeOtlpExporter?.forceFlush();
 }
 
 /**
- * Abort span uploads still in flight and say how many spans were lost. Used by
- * `Netra.shutdown()` at the end of its flush, so a hung endpoint cannot keep
- * the process alive.
+ * Abort span uploads still in flight. Used by `Netra.shutdown()` once its
+ * flush budget is spent, so a hung endpoint cannot keep the process alive.
  */
 export async function abortPendingExports(): Promise<void> {
-  if (!activeOtlpExporter) return;
-  activeOtlpExporter.abortPending();
-  await activeOtlpExporter.forceFlush();
-  if (queuedSpans > 0) {
-    activeOtlpExporter.reportLoss(queuedSpans, "The queue of finished spans was full.");
-    queuedSpans = 0;
-  }
-  activeOtlpExporter.noticeRemainingLoss();
+  activeOtlpExporter?.abortPending();
+  await settlePendingExports();
+}
+
+/** Say how many spans were lost since the last warning. A finished process would never run the timer that does. */
+export function reportLostSpans(): void {
+  activeOtlpExporter?.noticeRemainingLoss();
+}
+
+/** OpenTelemetry's batching processor drops spans without a word when its queue is full. It counts them in a private field. */
+function reportQueueDrops(exportProcessor: SpanProcessor, exporter: TrialAwareOTLPExporter | undefined): void {
+  const counter = exportProcessor as { _droppedSpansCount?: number };
+  const queueSpan = exportProcessor.onEnd.bind(exportProcessor);
+  exportProcessor.onEnd = (span) => {
+    const droppedBefore = counter._droppedSpansCount ?? 0;
+    queueSpan(span);
+    if ((counter._droppedSpansCount ?? 0) > droppedBefore) exporter?.reportLoss(1, "The queue of finished spans is full.");
+  };
 }
 
 /** True once Traceloop's one-shot initialize() has run in this process. */
@@ -676,12 +682,7 @@ function startTracing(
       headers: {},
       allowedInstrumentationLibraries: ALL_INSTRUMENTATION_LIBRARIES,
     });
-    queuedSpans = 0;
-    const queueSpan = exportProcessor.onEnd.bind(exportProcessor);
-    exportProcessor.onEnd = (span) => {
-      if (span.spanContext().traceFlags & TraceFlags.SAMPLED) queuedSpans++;
-      queueSpan(span);
-    };
+    reportQueueDrops(exportProcessor, activeOtlpExporter);
     const processors = createSpanProcessors(config, resolvedRootNames, localFiltering);
     if (provider === netraTracerProvider) {
       processors.unshift(exportProcessor);
@@ -1031,10 +1032,7 @@ function createExporter(config: Config, localFiltering: LocalFilteringSpanProces
     localFiltering.blockedParentMap,
   );
   const exportSpans = exporter.export.bind(exporter);
-  exporter.export = (spans, done) => {
-    queuedSpans -= spans.length;
-    exportSpans(spans.map(withVersion2Fields), done);
-  };
+  exporter.export = (spans, done) => exportSpans(spans.map(withVersion2Fields), done);
   return exporter;
 }
 

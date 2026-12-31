@@ -13,6 +13,7 @@ import {
   initInstrumentations,
   instrumentationsReady,
   isOutboundHttpInstrumented,
+  reportLostSpans,
   settlePendingExports,
   uninstrumentAll,
 } from "./instrumentation";
@@ -407,23 +408,27 @@ export class Netra {
         }
       })();
 
-      await Promise.race([
-        flushPromise,
-        new Promise<void>((resolve) => {
-          flushTimer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
+      const flushed = await Promise.race([
+        flushPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          flushTimer = setTimeout(() => resolve(false), FLUSH_TIMEOUT_MS);
           // Cleared below. Not unref'd: a retry waiting for its backoff does not keep the process alive.
         }),
       ]);
+      if (!flushed) {
+        // The endpoint did not answer within the budget. An open upload would
+        // keep the event loop, and so the process, alive (JS-PERF-003).
+        await abortPendingExports();
+      }
     } catch (e) {
       NetraLogger.error("Error during Netra trace shutdown:", e);
     } finally {
       clearTimeout(flushTimer);
     }
     try {
-      // An open upload would keep the event loop, and so the process, alive (JS-PERF-003).
-      await abortPendingExports();
+      reportLostSpans();
     } catch (e) {
-      NetraLogger.error("Error ending span exports:", e);
+      NetraLogger.error("Error reporting lost spans:", e);
     }
 
     try {
