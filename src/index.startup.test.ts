@@ -1,6 +1,6 @@
 /** How the SDK loads, starts and stops. Separate processes, because loading happens once per process. */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,15 +35,29 @@ describe("an app bundled into one ES module file, in a folder without node_modul
       // OpenTelemetry's CommonJS packages require Node's own modules.
       "--banner:js=import { createRequire as createBundleRequire } from 'node:module'; const require = createBundleRequire(import.meta.url);",
       ...options,
-      `--outfile=${outfile}`,
+      ...(options.includes("--splitting") ? [`--outdir=${join(folder, name)}`, "--out-extension:.js=.mjs"] : [`--outfile=${outfile}`]),
     ]);
-    return outfile;
+    return options.includes("--splitting") ? join(folder, name, "bundled-app.mjs") : outfile;
   }
 
   it("starts and exports a span", () => {
     const { result, stderr } = run(bundleWithDependencies("complete"));
     expect(result).toEqual({ spans: 1 });
     expect(stderr).not.toContain("Tracing is off");
+  }, 120_000);
+
+  it("starts and exports a span when the bundle is split into several files", () => {
+    const { result, stderr } = run(bundleWithDependencies("split", "--splitting"));
+    expect(result).toEqual({ spans: 1 });
+    expect(stderr).not.toContain("Tracing is off");
+  }, 120_000);
+
+  it("keeps running with one error when what is loaded is not Traceloop", () => {
+    const stub = join(folder, "stub.cjs");
+    writeFileSync(stub, "module.exports = { unrelated: true };");
+    const { result, stderr } = run(bundleWithDependencies("not-traceloop", `--alias:@traceloop/node-server-sdk=${stub}`));
+    expect(result).toEqual({ spans: 0 });
+    expect(stderr.match(/^\[Netra\].*$/gm)).toEqual([expect.stringContaining("Tracing is off")]);
   }, 120_000);
 
   it("keeps running with one error when Traceloop is missing", () => {
@@ -64,6 +78,20 @@ it("a finished process that never calls shutdown() is not kept alive by retries 
   runScript(bundleFixture("unreachable-endpoint", outDir.path), [], { NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9/telemetry" });
   expect(Date.now() - start).toBeLessThan(10_000);
 }, 60_000);
+
+it.each([["batches", "1", 20_000], ["each span at once", "", 2_000]])(
+  "after shutdown() on an endpoint that is down, every lost span is counted, exporting %s",
+  (_label, BATCH, count) => {
+    const { stderr } = runScript(bundleFixture("lost-spans", outDir.path), [], {
+      NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9/telemetry", BATCH, SPANS: String(count),
+    });
+    const lost = [...stderr.matchAll(/lost since the last warning: (\d+)/g)].map((match) => Number(match[1]));
+    expect(lost.length).toBeLessThanOrEqual(2);
+    expect(lost.reduce((sum, n) => sum + n, 0)).toBe(count);
+    expect(stderr).toContain(lost.length === 1 ? `warning: ${count}.` : `in total: ${count}.`);
+  },
+  60_000,
+);
 
 // C-AC10
 it.each([["each span at once", ""], ["batches", "1"]])(

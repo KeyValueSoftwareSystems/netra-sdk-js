@@ -159,6 +159,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   private readonly _sleepers = new Set<() => void>();
   /** Bumped by abortPending(); exports started before it stop retrying. */
   private _abortEpoch = 0;
+  private _spansLost = 0;
   private _spansLostSinceNotice = 0;
   /** Why spans were last lost; undefined once a warning has said so. */
   private _unreportedLoss: string | undefined;
@@ -194,7 +195,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     if (this._sending >= this._maxConcurrentExports && this._queue.length >= this._maxQueuedExports) {
       // The endpoint is not keeping up (or hangs) and the queue is full.
       // Holding more batches would grow memory without bound (JS-MEM-002).
-      this._reportLoss(
+      this.reportLoss(
         spans.length,
         `Span export skipped: ${this._sending} exports in flight and ${this._queue.length} waiting.`,
       );
@@ -282,7 +283,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     const requestBytes = data.byteLength;
     const tries = attempt > 1 ? ` after ${attempt} attempts` : "";
     if (last.statusCode !== undefined) {
-      this._reportLoss(
+      this.reportLoss(
         spanCount,
         formatExportFailure(last.statusCode, last.statusMessage, last.body, spanCount, requestBytes) +
           (tries ? ` (gave up${tries})` : ""),
@@ -291,7 +292,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     }
     const error = last.error ?? new Error(stopped() ? "Export aborted" : "Export deadline exceeded");
     // No response (connection refused, DNS, TLS, socket reset, timeout): nothing else logs this.
-    this._reportLoss(
+    this.reportLoss(
       spanCount,
       `Span export failed${tries}: ${error.message}. ` +
         `Dropped a batch of ${spanCount} spans (${requestBytes} bytes).`,
@@ -300,8 +301,9 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   }
 
   /** Counts spans that are gone for good and says so, at most once per interval. */
-  private _reportLoss(spanCount: number, reason: string): void {
+  reportLoss(spanCount: number, reason: string): void {
     this._spansLostSinceNotice += spanCount;
+    this._spansLost += spanCount;
     this._unreportedLoss = reason;
     if (!this._lossNoticeTimer) this._noticeLoss();
   }
@@ -311,12 +313,21 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     if (this._unreportedLoss === undefined) return;
     NetraLogger.notice(
       "warn",
-      `${this._unreportedLoss} Spans lost since the last warning: ${this._spansLostSinceNotice}.`,
+      `${this._unreportedLoss} Spans lost since the last warning: ${this._spansLostSinceNotice}` +
+        (this._spansLost > this._spansLostSinceNotice ? `, in total: ${this._spansLost}.` : "."),
     );
     this._unreportedLoss = undefined;
     this._spansLostSinceNotice = 0;
     this._lossNoticeTimer = setTimeout(() => this._noticeLoss(), LOSS_NOTICE_INTERVAL_MS);
     this._lossNoticeTimer.unref?.();
+  }
+
+  /** Says at once what was lost since the last warning. Otherwise it waits for a timer that a finished process never runs. */
+  noticeRemainingLoss(): void {
+    clearTimeout(this._lossNoticeTimer);
+    this._noticeLoss();
+    clearTimeout(this._lossNoticeTimer);
+    this._lossNoticeTimer = undefined;
   }
 
   /** Backoff wait that ends early when pending exports are aborted. */
@@ -434,9 +445,6 @@ export class TrialAwareOTLPExporter implements SpanExporter {
       this.abortPending();
       await Promise.allSettled([...this._inFlight]);
     }
-    // The last losses would otherwise wait for a timer that may never run.
-    clearTimeout(this._lossNoticeTimer);
-    this._noticeLoss();
-    clearTimeout(this._lossNoticeTimer);
+    this.noticeRemainingLoss();
   }
 }

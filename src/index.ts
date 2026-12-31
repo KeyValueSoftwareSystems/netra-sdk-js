@@ -13,6 +13,7 @@ import {
   initInstrumentations,
   instrumentationsReady,
   isOutboundHttpInstrumented,
+  settlePendingExports,
   uninstrumentAll,
 } from "./instrumentation";
 import { NetraLogger } from "./netraLogger";
@@ -396,27 +397,33 @@ export class Netra {
       // one-shot per process, so a later Netra.init() reuses this provider and
       // would otherwise export nothing.
       const flushPromise = (async () => {
-        if (typeof traceProvider?.forceFlush === "function") {
-          await traceProvider.forceFlush();
+        try {
+          if (typeof traceProvider?.forceFlush === "function") {
+            await traceProvider.forceFlush();
+          }
+        } finally {
+          // The first batch that fails ends the flush, while others are still being sent.
+          await settlePendingExports();
         }
       })();
 
-      const flushed = await Promise.race([
-        flushPromise.then(() => true),
-        new Promise<boolean>((resolve) => {
-          flushTimer = setTimeout(() => resolve(false), FLUSH_TIMEOUT_MS);
+      await Promise.race([
+        flushPromise,
+        new Promise<void>((resolve) => {
+          flushTimer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
           // Cleared below. Not unref'd: a retry waiting for its backoff does not keep the process alive.
         }),
       ]);
-      if (!flushed) {
-        // The endpoint did not answer within the budget. An open upload would
-        // keep the event loop, and so the process, alive (JS-PERF-003).
-        abortPendingExports();
-      }
     } catch (e) {
       NetraLogger.error("Error during Netra trace shutdown:", e);
     } finally {
       clearTimeout(flushTimer);
+    }
+    try {
+      // An open upload would keep the event loop, and so the process, alive (JS-PERF-003).
+      await abortPendingExports();
+    } catch (e) {
+      NetraLogger.error("Error ending span exports:", e);
     }
 
     try {
