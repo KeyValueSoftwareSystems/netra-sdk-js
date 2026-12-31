@@ -55,6 +55,25 @@ describe("Config security", () => {
       expect(new Config().headers["x-api-key"]).toBe(KEY);
     });
 
+    // C-AC3
+    it.each(["NETRA_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"])(
+      "goes to a Netra host in %s as x-api-key only",
+      (variable) => {
+        process.env[variable] = "https://api.eu.getnetra.ai/telemetry";
+        process.env.NETRA_API_KEY = KEY;
+        expect(new Config().headers).toEqual({ "x-api-key": KEY });
+      },
+    );
+
+    // C-AC3
+    it("treats a self-hosted name that contains getnetra as any other host", () => {
+      process.env.NETRA_API_KEY = KEY;
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "https://getnetra.acme.com/telemetry";
+      expect(new Config().headers).toEqual({});
+      process.env.NETRA_OTLP_ENDPOINT = "https://getnetra.acme.com/telemetry";
+      expect(new Config().headers).toEqual({ "x-api-key": KEY, Authorization: `Bearer ${KEY}` });
+    });
+
     it("keeps working for an explicit self-hosted NETRA_OTLP_ENDPOINT", () => {
       process.env.NETRA_OTLP_ENDPOINT = "https://netra.internal.example/telemetry";
       process.env.NETRA_API_KEY = KEY;

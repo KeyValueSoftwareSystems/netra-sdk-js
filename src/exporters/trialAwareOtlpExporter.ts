@@ -3,6 +3,7 @@ import * as https from "https";
 import { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
 import { ExportResult, ExportResultCode } from "@opentelemetry/core";
 import { ProtobufTraceSerializer } from "@opentelemetry/otlp-transformer";
+import { parseEndpoint } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { isTrialBlocked, setTrialBlocked } from "./utils";
 
@@ -12,10 +13,6 @@ const RESPONSE_EXCERPT_MAX_CHARS = 200;
 const PAYLOAD_TOO_LARGE_HINT =
   "Lower OTEL_BSP_MAX_EXPORT_BATCH_SIZE or reduce large span attributes such as prompts and completions.";
 
-/**
- * What the backend said, quoted: `error.message` from its error envelope (joined when it is a list
- * of validation messages), else an excerpt of the raw body.
- */
 /**
  * Text from the endpoint, made safe to print: control characters (newlines,
  * ANSI escape sequences) are escaped and the length is capped, whether it came
@@ -29,6 +26,10 @@ export function sanitizeForLog(text: string, maxChars = RESPONSE_EXCERPT_MAX_CHA
   );
 }
 
+/**
+ * What the backend said, quoted: `error.message` from its error envelope (joined when it is a list
+ * of validation messages), else an excerpt of the raw body.
+ */
 function describeServerMessage(responseBody: string): string {
   try {
     const parsed: unknown = JSON.parse(responseBody);
@@ -69,7 +70,7 @@ function formatExportFailure(
 interface ExporterConfig {
   url: string;
   headers?: Record<string, string>;
-  /** Overall deadline for one batch, all attempts included. */
+  /** Time limit for sending one batch, all attempts included. Waiting for a free slot does not count. */
   timeoutMillis?: number;
   /** Most exports sending at once; further batches wait in a bounded queue. */
   maxConcurrentExports?: number;
@@ -87,8 +88,8 @@ const MAX_BACKOFF_MS = 5_000;
 const MAX_RESPONSE_BODY_BYTES = 64 * 1024;
 /** Statuses worth retrying: the batch was not processed and may be next time. */
 const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
-/** At most one "too many exports in flight" warning per interval. */
-const SATURATION_NOTICE_INTERVAL_MS = 10_000;
+/** At most one warning about lost spans per interval. */
+const LOSS_NOTICE_INTERVAL_MS = 10_000;
 
 /** Reads OTEL_EXPORTER_OTLP_TRACES_TIMEOUT / OTEL_EXPORTER_OTLP_TIMEOUT (ms). */
 function timeoutFromEnv(): number | undefined {
@@ -141,7 +142,8 @@ interface AttemptResult {
 }
 
 export class TrialAwareOTLPExporter implements SpanExporter {
-  private _url: string;
+  /** Undefined when the configured URL is not a valid http or https URL. */
+  private readonly _url: URL | undefined;
   private _headers: Record<string, string>;
   private _isShutdown = false;
   private readonly _timeoutMillis: number;
@@ -155,11 +157,14 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   private readonly _sleepers = new Set<() => void>();
   /** Bumped by abortPending(); exports started before it stop retrying. */
   private _abortEpoch = 0;
-  private _droppedSinceNotice = 0;
-  private _lastSaturationNotice = 0;
+  private _spansLostSinceNotice = 0;
+  /** Why spans were last lost; undefined once a warning has said so. */
+  private _unreportedLoss: string | undefined;
+  /** Runs while a warning is recent enough that the next one has to wait. */
+  private _lossNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(config: ExporterConfig) {
-    this._url = config.url;
+    this._url = parseEndpoint(config.url);
     // Copied so later changes to the caller's object do not leak into exports.
     this._headers = { ...(config.headers || {}) };
     this._timeoutMillis = config.timeoutMillis ?? timeoutFromEnv() ?? DEFAULT_EXPORT_TIMEOUT_MS;
@@ -175,20 +180,22 @@ export class TrialAwareOTLPExporter implements SpanExporter {
       return resultCallback({ code: ExportResultCode.SUCCESS });
     }
 
+    const url = this._url;
+    if (!url) {
+      // The value is left out: it can hold a password.
+      return resultCallback({
+        code: ExportResultCode.FAILED,
+        error: new Error("The endpoint is not a valid http or https URL"),
+      });
+    }
+
     if (this._sending >= this._maxConcurrentExports && this._queue.length >= this._maxQueuedExports) {
       // The endpoint is not keeping up (or hangs) and the queue is full.
       // Holding more batches would grow memory without bound (JS-MEM-002).
-      this._droppedSinceNotice += spans.length;
-      const now = Date.now();
-      if (now - this._lastSaturationNotice >= SATURATION_NOTICE_INTERVAL_MS) {
-        NetraLogger.notice(
-          "warn",
-          `Span export skipped: ${this._sending} exports in flight and ${this._queue.length} waiting. ` +
-            `Dropped ${this._droppedSinceNotice} spans since the last warning.`,
-        );
-        this._lastSaturationNotice = now;
-        this._droppedSinceNotice = 0;
-      }
+      this._reportLoss(
+        spans.length,
+        `Span export skipped: ${this._sending} exports in flight and ${this._queue.length} waiting.`,
+      );
       return resultCallback({
         code: ExportResultCode.FAILED,
         error: new Error("Too many exports in flight"),
@@ -207,11 +214,10 @@ export class TrialAwareOTLPExporter implements SpanExporter {
       });
     }
 
-    // The deadline and abort epoch are fixed now, so time spent queued counts and an abort reaches queued batches.
-    const deadline = Date.now() + this._timeoutMillis;
+    // Fixed now, so an abort also reaches batches that are still queued.
     const epoch = this._abortEpoch;
     const task = this._acquireSlot()
-      .then(() => this._send(data, spans.length, deadline, epoch))
+      .then(() => this._send(url, data, spans.length, epoch))
       .finally(() => this._releaseSlot())
       .then(resultCallback, (err) =>
         resultCallback({ code: ExportResultCode.FAILED, error: err instanceof Error ? err : new Error(String(err)) }),
@@ -235,15 +241,16 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   }
 
   /**
-   * Send one batch with retries, all within `_timeoutMillis` (JS-PERF-003,
-   * JS-PERF-006). Always settles.
+   * Send one batch with retries, all within `_timeoutMillis` from now
+   * (JS-PERF-003, JS-PERF-006). Always settles.
    */
   private async _send(
+    url: URL,
     data: Uint8Array,
     spanCount: number,
-    deadline: number,
     epoch: number,
   ): Promise<ExportResult> {
+    const deadline = Date.now() + this._timeoutMillis;
     let last: AttemptResult = { body: "" };
     let attempt = 0;
     const stopped = () => this._isShutdown || this._abortEpoch !== epoch;
@@ -252,7 +259,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
       attempt++;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      last = await this._attempt(data, remaining);
+      last = await this._attempt(url, data, remaining);
 
       const status = last.statusCode;
       if (status !== undefined && status >= 200 && status < 300) {
@@ -273,9 +280,8 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     const requestBytes = data.byteLength;
     const tries = attempt > 1 ? ` after ${attempt} attempts` : "";
     if (last.statusCode !== undefined) {
-      // The batch is not retried further, so it is gone: always shown.
-      NetraLogger.notice(
-        "warn",
+      this._reportLoss(
+        spanCount,
         formatExportFailure(last.statusCode, last.statusMessage, last.body, spanCount, requestBytes) +
           (tries ? ` (gave up${tries})` : ""),
       );
@@ -283,12 +289,32 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     }
     const error = last.error ?? new Error(stopped() ? "Export aborted" : "Export deadline exceeded");
     // No response (connection refused, DNS, TLS, socket reset, timeout): nothing else logs this.
-    NetraLogger.notice(
-      "warn",
+    this._reportLoss(
+      spanCount,
       `Span export failed${tries}: ${error.message}. ` +
         `Dropped a batch of ${spanCount} spans (${requestBytes} bytes).`,
     );
     return { code: ExportResultCode.FAILED, error };
+  }
+
+  /** Counts spans that are gone for good and says so, at most once per interval. */
+  private _reportLoss(spanCount: number, reason: string): void {
+    this._spansLostSinceNotice += spanCount;
+    this._unreportedLoss = reason;
+    if (!this._lossNoticeTimer) this._noticeLoss();
+  }
+
+  private _noticeLoss(): void {
+    this._lossNoticeTimer = undefined;
+    if (this._unreportedLoss === undefined) return;
+    NetraLogger.notice(
+      "warn",
+      `${this._unreportedLoss} Spans lost since the last warning: ${this._spansLostSinceNotice}.`,
+    );
+    this._unreportedLoss = undefined;
+    this._spansLostSinceNotice = 0;
+    this._lossNoticeTimer = setTimeout(() => this._noticeLoss(), LOSS_NOTICE_INTERVAL_MS);
+    this._lossNoticeTimer.unref?.();
   }
 
   /** Backoff wait that ends early when the exporter shuts down. */
@@ -305,9 +331,8 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   }
 
   /** One HTTP attempt, bounded by `timeoutMs`. Always settles exactly once. */
-  private _attempt(data: Uint8Array, timeoutMs: number): Promise<AttemptResult> {
+  private _attempt(url: URL, data: Uint8Array, timeoutMs: number): Promise<AttemptResult> {
     return new Promise<AttemptResult>((resolve) => {
-      const url = new URL(this._url);
       const options: https.RequestOptions = {
         hostname: url.hostname,
         port: url.port,
@@ -384,7 +409,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     for (const start of queued) start();
   }
 
-  /** Waits for in-flight exports; each is bounded by its deadline. */
+  /** Waits for exports that are sending or queued. Each send is bounded by its deadline. */
   async forceFlush(): Promise<void> {
     await Promise.allSettled([...this._inFlight]);
   }
@@ -401,5 +426,9 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     for (const req of this._activeRequests) req.destroy();
     this._activeRequests.clear();
     await Promise.allSettled([...this._inFlight]);
+    // The last losses would otherwise wait for a timer that may never run.
+    clearTimeout(this._lossNoticeTimer);
+    this._noticeLoss();
+    clearTimeout(this._lossNoticeTimer);
   }
 }

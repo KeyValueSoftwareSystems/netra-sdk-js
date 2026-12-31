@@ -171,6 +171,8 @@ export class Netra {
   private static _SDK_NAME = "netra_sdk";
 
   private static _initialized = false;
+  /** True while init() waits for Traceloop, which only happens in a bundled app. */
+  private static _starting = false;
   private static _config: Config | undefined;
   private static _tracer: any;
   private static _metricsEnabled = false;
@@ -205,7 +207,7 @@ export class Netra {
     if (this._shutdownPromise) {
       await this._shutdownPromise;
     }
-    if (this._initialized) {
+    if (this._initialized || this._starting) {
       NetraLogger.notice("warn", "Netra.init() called more than once; ignoring subsequent calls.");
       return;
     }
@@ -222,12 +224,24 @@ export class Netra {
     });
 
     // Initialize instrumentations and get effective provider
-    const effectiveProvider = initInstrumentations(
+    const started = initInstrumentations(
       cfg,
       config.instruments,
       config.blockInstruments,
       config.rootInstruments,
     );
+    let effectiveProvider: Awaited<typeof started>;
+    if (started instanceof Promise) {
+      this._starting = true;
+      try {
+        effectiveProvider = await started;
+      } finally {
+        this._starting = false;
+      }
+    } else {
+      // No await here, so spans started right after an init() that the app does not await are recorded.
+      effectiveProvider = started;
+    }
 
     if (cfg.propagateBaggageHosts.length > 0 && !isOutboundHttpInstrumented()) {
       NetraLogger.notice(

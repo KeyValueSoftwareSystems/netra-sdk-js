@@ -2,7 +2,7 @@
  * Base HTTP client for Netra API calls
  */
 
-import { Config } from "../config";
+import { Config, hasHeader } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
@@ -102,7 +102,7 @@ export class NetraHttpClient {
 
   private buildHeaders(config: Config): Record<string, string> {
     const headers: Record<string, string> = { ...config.headers };
-    if (config.apiKey) {
+    if (config.apiKey && !hasHeader(headers, "x-api-key")) {
       headers["x-api-key"] = config.apiKey;
     }
     headers["Content-Type"] = "application/json";

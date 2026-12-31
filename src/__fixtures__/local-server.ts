@@ -40,7 +40,8 @@ export async function serve(
         method: req.method ?? "",
         url: req.url ?? "",
         headers: req.headers,
-        body: text ? JSON.parse(text) : undefined,
+        // Exported spans are protobuf.
+        body: text && req.headers["content-type"] !== "application/x-protobuf" ? JSON.parse(text) : undefined,
       };
       seen.push(request);
       handler(request, res);

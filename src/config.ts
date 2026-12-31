@@ -11,19 +11,37 @@ import { SDK_VERSION } from "./version";
 const NETRA_API_KEY_HEADER = "x-api-key";
 const NETRA_HOST_SUFFIX = "getnetra.ai";
 
+/** The characters HTTP allows in a header name and in a header value (tabs included). */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+export function hasHeader(headers: Record<string, string>, name: string): boolean {
+  return Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+}
+
+/**
+ * The endpoint as a URL, or undefined when it is not a valid http or https URL.
+ * The original error is not kept: Node puts the whole endpoint in it, which can
+ * hold a password.
+ */
+export function parseEndpoint(endpoint: string | undefined): URL | undefined {
+  try {
+    const url = new URL(String(endpoint));
+    // Without a scheme, "user:password@host" parses as the scheme "user:" and a path.
+    return url.protocol === "http:" || url.protocol === "https:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * True when `endpoint` is a Netra-hosted URL (`getnetra.ai` or a subdomain).
  * Decided on the parsed hostname: a substring test on the whole URL would
  * also match `https://collector.example/getnetra` (JS-SEC-006).
  */
 export function isNetraHost(endpoint: string | undefined): boolean {
-  if (!endpoint) return false;
-  try {
-    const host = new URL(endpoint.trim()).hostname.toLowerCase();
-    return host === NETRA_HOST_SUFFIX || host.endsWith(`.${NETRA_HOST_SUFFIX}`);
-  } catch {
-    return false;
-  }
+  const host = parseEndpoint(endpoint)?.hostname.toLowerCase();
+  return host !== undefined && (host === NETRA_HOST_SUFFIX || host.endsWith(`.${NETRA_HOST_SUFFIX}`));
 }
 
 /** decodeURIComponent that returns the input unchanged on malformed escapes (JS-PERF-008). */
@@ -281,19 +299,25 @@ export class Config {
    * a self-hosted Netra, keeps receiving it.
    */
   private _getApiKey(): string | undefined {
-    const key = process.env.NETRA_API_KEY;
-    if (
-      key &&
-      this.otlpEndpointSource === "OTEL_EXPORTER_OTLP_ENDPOINT" &&
-      !isNetraHost(this.otlpEndpoint)
-    ) {
-      let host = "that endpoint";
-      try { host = new URL(String(this.otlpEndpoint).trim()).host; } catch { /* keep generic */ }
+    const key = process.env.NETRA_API_KEY?.trim();
+    if (!key) return undefined;
+    if (!HEADER_VALUE.test(key)) {
       NetraLogger.notice(
-        "warn",
-        `NETRA_API_KEY is not sent to ${host}: it comes from OTEL_EXPORTER_OTLP_ENDPOINT and is not a Netra endpoint. ` +
-          "Fix: set NETRA_OTLP_ENDPOINT to https://api.getnetra.ai/telemetry (or your Netra endpoint).",
+        "error",
+        "NETRA_API_KEY contains a line break or another character that can't be sent, so it is not used. Fix: copy the key again from the Netra dashboard.",
       );
+      return undefined;
+    }
+    if (this.otlpEndpointSource === "OTEL_EXPORTER_OTLP_ENDPOINT" && !isNetraHost(this.otlpEndpoint)) {
+      const host = parseEndpoint(this.otlpEndpoint)?.host;
+      // An invalid endpoint has its own message, when tracing starts.
+      if (host) {
+        NetraLogger.notice(
+          "warn",
+          `NETRA_API_KEY is not sent to ${host}, because that endpoint comes from OTEL_EXPORTER_OTLP_ENDPOINT and is not a getnetra.ai host. ` +
+            "If it is a self-hosted Netra, traces and API calls will be rejected. Fix: set NETRA_OTLP_ENDPOINT to your Netra endpoint.",
+        );
+      }
       return undefined;
     }
     return key;
@@ -314,21 +338,41 @@ export class Config {
       return this._parseEnvHeaders(headers);
     }
 
-    // A copy: authentication headers are added below, and must not be written
-    // into the object the application passed in (JS-SEC-022).
-    return { ...headers };
+    return this._cleanHeaders(Object.entries(headers));
+  }
+
+  /**
+   * Header names and values without surrounding whitespace. One bad header makes
+   * Node refuse every request, so a header that can't be sent is dropped. Always a
+   * new object: the authentication headers are added to it, and must not be
+   * written into the one the application passed in (JS-SEC-022).
+   */
+  private _cleanHeaders(entries: Array<[string, unknown]>): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const [rawName, rawValue] of entries) {
+      const name = rawName.trim();
+      const value = String(rawValue ?? "").trim();
+      if (HEADER_NAME.test(name) && HEADER_VALUE.test(value)) {
+        result[name] = value;
+        continue;
+      }
+      NetraLogger.notice(
+        "error",
+        `The header "${name.replace(/[^\x20-\x7e]/g, "?")}" is not sent, because it contains a line break or another character that headers can't have.`,
+      );
+    }
+    return result;
   }
 
   private _parseEnvHeaders(headers: string): Record<string, string> {
-    const result: Record<string, string> = {};
-    const pairs = headers.split(",");
-    for (const pair of pairs) {
+    const entries: Array<[string, string]> = [];
+    for (const pair of headers.split(",")) {
       const [key, ...valueParts] = pair.split("=");
-      if (key && valueParts.length > 0) {
-        result[key.trim()] = valueParts.join("=").trim();
+      if (key.trim() && valueParts.length > 0) {
+        entries.push([key, valueParts.join("=")]);
       }
     }
-    return result;
+    return this._cleanHeaders(entries);
   }
 
   /**
@@ -337,13 +381,8 @@ export class Config {
    * (through `headers` or NETRA_HEADERS); header names match case-insensitively.
    */
   private _validateApiKey(): void {
-    if (!this.otlpEndpoint || !isNetraHost(this.otlpEndpoint) || this.apiKey) {
-      return;
-    }
-    const hasApiKeyHeader = Object.keys(this.headers).some(
-      (name) => name.toLowerCase() === NETRA_API_KEY_HEADER,
-    );
-    if (hasApiKeyHeader) {
+    // A key that can't be used has its own message.
+    if (!isNetraHost(this.otlpEndpoint) || process.env.NETRA_API_KEY?.trim() || hasHeader(this.headers, NETRA_API_KEY_HEADER)) {
       return;
     }
     NetraLogger.notice("error",
@@ -352,17 +391,18 @@ export class Config {
     );
   }
 
+  /** Adds the key to the headers. A header the app set itself is never replaced. */
   private _setupAuthentication(): void {
     if (!this.apiKey || !this.otlpEndpoint) {
       return;
     }
 
-    const isNetra = isNetraHost(this.otlpEndpoint);
-    const authKey = isNetra ? "x-api-key" : "Authorization";
-    const authValue = isNetra ? this.apiKey : `Bearer ${this.apiKey}`;
-
-    if (!this.headers[authKey]) {
-      this.headers[authKey] = authValue;
+    if (!hasHeader(this.headers, NETRA_API_KEY_HEADER)) {
+      this.headers[NETRA_API_KEY_HEADER] = this.apiKey;
+    }
+    // A self-hosted Netra can be behind a gateway that checks this one.
+    if (!isNetraHost(this.otlpEndpoint) && !hasHeader(this.headers, "Authorization")) {
+      this.headers.Authorization = `Bearer ${this.apiKey}`;
     }
   }
 

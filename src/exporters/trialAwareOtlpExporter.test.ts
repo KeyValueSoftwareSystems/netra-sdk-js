@@ -6,7 +6,7 @@
 import * as http from "node:http";
 import { AddressInfo, Socket } from "node:net";
 import { ExportResult, ExportResultCode } from "@opentelemetry/core";
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { BasicTracerProvider, InMemorySpanExporter, ReadableSpan, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { NetraLogger } from "../netraLogger";
@@ -21,6 +21,11 @@ import {
 } from "./utils";
 
 const NO_SPANS: ReadableSpan[] = [];
+const ONE_SPAN: ReadableSpan[] = (() => {
+  const memory = new InMemorySpanExporter();
+  new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(memory)] }).getTracer("t").startSpan("s").end();
+  return memory.getFinishedSpans();
+})();
 const exportOnce = (e: TrialAwareOTLPExporter) =>
   new Promise<ExportResult>((resolve) => e.export(NO_SPANS, resolve));
 
@@ -152,6 +157,60 @@ describe("TrialAwareOTLPExporter", () => {
     await server.close();
   });
 
+  // C-AC1
+  it("waiting for a free slot does not count against a batch's time limit", async () => {
+    let received = 0;
+    const server = await startServer((_q, res) => {
+      received++;
+      setTimeout(() => json(res, 200, {}), 100);
+    });
+    const exporter = new TrialAwareOTLPExporter({ url: server.url, timeoutMillis: 1000 });
+    const results = await Promise.all(
+      Array.from({ length: 400 }, () => new Promise<ExportResult>((resolve) => exporter.export(ONE_SPAN, resolve))),
+    );
+    expect(results.filter((r) => r.code === ExportResultCode.SUCCESS)).toHaveLength(400);
+    expect(received).toBe(400);
+    await server.close();
+  }, 30_000);
+
+  describe("warnings about lost spans", () => {
+    afterEach(() => vi.useRealTimers());
+
+    const lost = () =>
+      vi.mocked(NetraLogger.notice).mock.calls.map(([, message]) => Number(/lost since the last warning: (\d+)/.exec(String(message))?.[1]));
+    const exportSpan = (exporter: TrialAwareOTLPExporter) =>
+      new Promise<ExportResult>((resolve) => exporter.export(ONE_SPAN, resolve));
+
+    // C-AC2
+    it("100 rejected batches give one warning in 10 s, and the counts add up", async () => {
+      vi.useFakeTimers();
+      const server = await startServer((_q, res) => json(res, 400, { error: { message: "bad" } }));
+      const exporter = new TrialAwareOTLPExporter({ url: server.url });
+      await Promise.all(Array.from({ length: 100 }, () => exportSpan(exporter)));
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(lost()).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lost()).toEqual([1, 99]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(lost()).toEqual([1, 99]);
+      await server.close();
+    });
+
+    // C-AC2
+    it("100 batches that find the queue full give one warning in 10 s, and the counts add up", async () => {
+      vi.useFakeTimers();
+      const server = await startServer(() => { /* never answers */ });
+      const exporter = new TrialAwareOTLPExporter({ url: server.url, maxConcurrentExports: 1, maxQueuedExports: 1, timeoutMillis: 60_000 });
+      const pending = [exportSpan(exporter), exportSpan(exporter)];
+      await Promise.all(Array.from({ length: 100 }, () => exportSpan(exporter)));
+      expect(lost()).toEqual([1]);
+      await exporter.shutdown(); // reports the rest, with the two that were still pending
+      await Promise.all(pending);
+      expect(lost()).toEqual([1, 101]);
+      await server.close();
+    });
+  });
+
   it("MEM-002: drops batches only when the bounded queue is full", async () => {
     const server = await startServer(() => { /* never answers */ });
     const exporter = new TrialAwareOTLPExporter({ url: server.url, timeoutMillis: 600, maxConcurrentExports: 1, maxQueuedExports: 2 });
@@ -159,10 +218,7 @@ describe("TrialAwareOTLPExporter", () => {
     const overflow = await exportOnce(exporter);
     expect(overflow.code).toBe(ExportResultCode.FAILED);
     expect(overflow.error?.message).toMatch(/in flight/);
-    const t0 = Date.now();
     await Promise.all(accepted);
-    // Queued batches share the deadline set when they were accepted.
-    expect(Date.now() - t0).toBeLessThan(1500);
     await server.close();
   });
 

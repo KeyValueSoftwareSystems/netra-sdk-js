@@ -1,5 +1,5 @@
 import axios, { Axios, AxiosResponse, AxiosError } from "axios";
-import { Config } from "../config";
+import { Config, hasHeader } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
@@ -98,7 +98,7 @@ export class SimulationHttpClient {
      */
     private _buildHeaders(config: Config): Record<string, string> {
         const headers: Record<string, string> = { ...config.headers, "Content-Type": "application/json" };
-        if (config.apiKey) {
+        if (config.apiKey && !hasHeader(headers, "x-api-key")) {
             headers["x-api-key"] = config.apiKey;
         }
         return headers;
