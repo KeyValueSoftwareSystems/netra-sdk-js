@@ -3,8 +3,10 @@
  * Exposed as Netra.evaluation
  */
 
+import { context } from "@opentelemetry/api";
 import { Config } from "../../config";
 import { NetraLogger } from "../../netraLogger";
+import { contextWithSessionScope } from "../../processors/session-span-processor";
 import { SpanWrapper } from "../../span-wrapper";
 import { EvaluationHttpClient } from "./client";
 import {
@@ -313,14 +315,9 @@ export class Evaluation {
       await semaphore.acquire();
       try {
         const ctx = this.createItemContext(idx, item);
-        const itemResult = await this.executeItemPipeline(
-          runId,
-          name,
-          ctx,
-          task,
-          evaluators,
-          results,
-          bgEvalTasks,
+        // Items run in parallel, so each gets its own session scope.
+        const itemResult = await context.with(contextWithSessionScope(context.active()), () =>
+          this.executeItemPipeline(runId, name, ctx, task, evaluators, results, bgEvalTasks),
         );
 
         completedItems += 1;

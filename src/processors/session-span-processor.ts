@@ -68,25 +68,56 @@ export const CUSTOM_KEYS_BAGGAGE_KEY = "custom_keys";
 export const CUSTOM_BAGGAGE_PREFIX = "custom.";
 export type SessionValues = Readonly<Partial<Record<SessionKey, string>>>;
 
-// Not baggage: only NetraBaggagePropagator moves identity on or off the wire, per its policy.
-const NETRA_SESSION_CONTEXT_KEY = createContextKey("netra.session");
-
-export function getSessionValues(ctx: Context = context.active()): SessionValues {
-  return (ctx.getValue(NETRA_SESSION_CONTEXT_KEY) as SessionValues | undefined) ?? {};
+/** Shared by all code of one request, `withSession` call or test item: a setter anywhere in it changes `values`. */
+interface SessionScope {
+  values: SessionValues;
 }
 
-export function contextWithSessionValues(ctx: Context, values: SessionValues): Context {
+// Not baggage: only NetraBaggagePropagator moves identity on or off the wire, per its policy.
+const SESSION_SCOPE_CONTEXT_KEY = createContextKey("netra.session_scope");
+// Values set outside any scope. Immutable: a shared object here would let one job change another's identity.
+const UNSCOPED_SESSION_CONTEXT_KEY = createContextKey("netra.session");
+
+function getSessionScope(ctx: Context): SessionScope | undefined {
+  return ctx.getValue(SESSION_SCOPE_CONTEXT_KEY) as SessionScope | undefined;
+}
+
+export function getSessionValues(ctx: Context = context.active()): SessionValues {
+  return (
+    getSessionScope(ctx)?.values ??
+    (ctx.getValue(UNSCOPED_SESSION_CONTEXT_KEY) as SessionValues | undefined) ??
+    {}
+  );
+}
+
+/**
+ * Returns `ctx` with a new session scope that starts with the values `ctx` has.
+ * In `values`, a string replaces a value, `""` removes it and `undefined` keeps it.
+ */
+export function contextWithSessionScope(ctx: Context, values: SessionValues = {}): Context {
   const merged: Partial<Record<SessionKey, string>> = { ...getSessionValues(ctx) };
   for (const [key, value] of Object.entries(values) as [SessionKey, string | undefined][]) {
     if (value) merged[key] = value;
+    else if (value === "") delete merged[key];
   }
-  return ctx.setValue(NETRA_SESSION_CONTEXT_KEY, Object.freeze(merged));
+  const scope: SessionScope = { values: merged };
+  return ctx.setValue(SESSION_SCOPE_CONTEXT_KEY, scope);
 }
 
-// Uses enterWith: outside a per-request scope, later work started by the caller inherits the value.
+/**
+ * Sets a value for the rest of the current scope. Outside a scope it uses
+ * enterWith, so only the current async flow and work started from it see it.
+ */
 export function setSessionValue(key: SessionKey, value: string): boolean {
   try {
-    return safeEnterWith(contextWithSessionValues(context.active(), { [key]: value }));
+    const ctx = context.active();
+    const scope = getSessionScope(ctx);
+    const values = { ...getSessionValues(ctx), [key]: value };
+    if (scope) {
+      scope.values = values;
+      return true;
+    }
+    return safeEnterWith(ctx.setValue(UNSCOPED_SESSION_CONTEXT_KEY, values));
   } catch (e) {
     NetraLogger.debug("SessionSpanProcessor: failed to set session value:", e);
     return false;
@@ -102,11 +133,13 @@ export function getSessionValue(key: SessionKey): string | undefined {
 }
 
 /**
- * Clear the session values of the current async context.
+ * Clear the session values of the current scope, or of the current async flow outside a scope.
  */
 export function clearSessionValues(): void {
   try {
-    safeEnterWith(context.active().deleteValue(NETRA_SESSION_CONTEXT_KEY));
+    const scope = getSessionScope(context.active());
+    if (scope) scope.values = {};
+    else safeEnterWith(context.active().deleteValue(UNSCOPED_SESSION_CONTEXT_KEY));
   } catch (e) {
     NetraLogger.warn("SessionSpanProcessor: Failed to clear session values:", e);
   }

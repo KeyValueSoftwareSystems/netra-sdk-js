@@ -11,7 +11,7 @@ import {
 import { W3CBaggagePropagator } from "@opentelemetry/core";
 import { NetraLogger } from "../netraLogger";
 import {
-  contextWithSessionValues,
+  contextWithSessionScope,
   CUSTOM_BAGGAGE_PREFIX,
   CUSTOM_KEYS_BAGGAGE_KEY,
   getSessionValues,
@@ -110,14 +110,26 @@ export function isBaggageHostAllowed(host: string | undefined): boolean {
 function logInboundIdentityIgnored(keys: string[]): void {
   if (inboundIdentityNoticeLogged) return;
   inboundIdentityNoticeLogged = true;
+  // The caller chooses the text of custom keys, so it could forge log lines with them.
+  const names = new Set(keys.map((key) => (isSessionKey(key) ? key : `${CUSTOM_BAGGAGE_PREFIX}*`)));
   NetraLogger.notice(
     "warn",
-    `A calling service sent a user, session, tenant or custom attributes (${[...keys].sort().join(", ")}), which was not used. To record requests under the values your own services send, set NETRA_TRUST_INBOUND_BAGGAGE=true on this service. This message is shown once.`,
+    `A calling service sent a user, session, tenant or custom attributes (${[...names].sort().join(", ")}), which was not used. To record requests under the values your own services send, set NETRA_TRUST_INBOUND_BAGGAGE=true on this service. This message is shown once.`,
   );
 }
 
+/** Marks Netra's propagator, also one from another loaded copy of the SDK. */
+export const NETRA_PROPAGATOR = Symbol.for("netra.baggage_propagator");
+
+/**
+ * Wraps the propagator that reads and writes the headers. Applies Netra's
+ * rules to the baggage on both sides, and gives every extracted context its
+ * own session scope.
+ */
 export class NetraBaggagePropagator implements TextMapPropagator {
-  private readonly inner = new W3CBaggagePropagator();
+  readonly [NETRA_PROPAGATOR] = true;
+
+  constructor(private readonly inner: TextMapPropagator = new W3CBaggagePropagator()) {}
 
   inject(ctx: Context, carrier: unknown, setter: TextMapSetter): void {
     let out = stripReservedBaggage(ctx);
@@ -140,26 +152,40 @@ export class NetraBaggagePropagator implements TextMapPropagator {
 
   extract(ctx: Context, carrier: unknown, getter: TextMapGetter): Context {
     const extracted = this.inner.extract(ctx, carrier, getter);
-    const baggage = propagation.getBaggage(extracted);
-    if (!baggage || baggage === propagation.getBaggage(ctx)) {
-      return stripReservedBaggage(extracted);
+    const own = propagation.getBaggage(ctx);
+    const inbound = propagation.getBaggage(extracted);
+    if (!inbound || inbound === own) {
+      return contextWithSessionScope(stripReservedBaggage(extracted));
     }
 
-    const identityKeys = keysWhere(baggage, isIdentityKey);
-    let out = extracted;
+    const callerKeys = keysWhere(inbound, isIdentityKey);
+    const session: Partial<Record<SessionKey, string>> = {};
+    let baggage = inbound;
 
-    if (identityKeys.length > 0 && policy.trustInbound) {
-      const sessionKeys = identityKeys.filter(isSessionKey);
-      const session: Partial<Record<SessionKey, string>> = {};
-      for (const key of sessionKeys) session[key] = baggage.getEntry(key)?.value;
-      out = contextWithSessionValues(out, session);
-      out = withoutEntries(out, baggage, sessionKeys);
-    } else if (identityKeys.length > 0) {
-      logInboundIdentityIgnored(identityKeys);
-      out = withoutEntries(out, baggage, identityKeys);
+    if (callerKeys.length > 0 && !policy.trustInbound) {
+      logInboundIdentityIgnored(callerKeys);
+      baggage = baggage.removeEntries(...callerKeys);
+    } else if (callerKeys.length > 0) {
+      const sessionKeys = callerKeys.filter(isSessionKey);
+      const appSession = getSessionValues(ctx);
+      for (const key of sessionKeys) {
+        if (!appSession[key]) session[key] = inbound.getEntry(key)?.value || undefined;
+      }
+      baggage = baggage.removeEntries(...sessionKeys);
+      if (own?.getEntry(CUSTOM_KEYS_BAGGAGE_KEY)) {
+        baggage = baggage.removeEntries(...callerKeys.filter(isCustomKey));
+      }
     }
 
-    return stripReservedBaggage(out);
+    // The inbound header replaced the app's own baggage; put back what the app itself had set.
+    for (const [key, entry] of own?.getAllEntries() ?? []) {
+      if (isIdentityKey(key)) baggage = baggage.setEntry(key, entry);
+    }
+
+    const out = baggage.getAllEntries().length > 0
+      ? propagation.setBaggage(extracted, baggage)
+      : propagation.deleteBaggage(extracted);
+    return contextWithSessionScope(stripReservedBaggage(out), session);
   }
 
   fields(): string[] {

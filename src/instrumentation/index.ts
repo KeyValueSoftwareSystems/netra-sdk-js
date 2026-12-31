@@ -39,12 +39,13 @@ import { typeORMInstrumentor } from "./typeorm";
 import { typeSafeInstrumentor } from "./typesafe";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
-import { propagation } from "@opentelemetry/api";
+import { propagation, TextMapPropagator } from "@opentelemetry/api";
 import {
   CompositePropagator,
+  W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from "@opentelemetry/core";
-import { NetraBaggagePropagator } from "../utils/netra-baggage-propagator";
+import { NETRA_PROPAGATOR, NetraBaggagePropagator } from "../utils/netra-baggage-propagator";
 
 // Interface for TracerProvider with addSpanProcessor method
 interface TracerProviderWithProcessors {
@@ -83,11 +84,34 @@ function isPackageInstalled(packageName: string): boolean {
  */
 export let instrumentationsReady: Promise<void> = Promise.resolve();
 
-propagation.setGlobalPropagator(
-  new CompositePropagator({
-    propagators: [new W3CTraceContextPropagator(), new NetraBaggagePropagator()],
-  }),
-);
+/** The propagator already registered in this process, if any. */
+function registeredPropagator(): TextMapPropagator | undefined {
+  // The API registers only once and has no public getter; without a propagator it returns one with no fields.
+  if (propagation.fields().length === 0) return undefined;
+  return (propagation as unknown as { _getGlobalPropagator?(): TextMapPropagator })._getGlobalPropagator?.();
+}
+
+/**
+ * Install Netra's propagator. One registered earlier keeps reading and writing
+ * its own headers inside it. A second copy of the SDK (ESM and CommonJS loaded
+ * together) must not wrap the first: the copy that is never initialized would
+ * apply the default policy to both.
+ */
+function installNetraPropagator(): void {
+  const existing = registeredPropagator();
+  if (existing && NETRA_PROPAGATOR in existing) return;
+  if (existing) propagation.disable();
+  propagation.setGlobalPropagator(
+    new NetraBaggagePropagator(
+      existing ??
+        new CompositePropagator({
+          propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+        }),
+    ),
+  );
+}
+
+installNetraPropagator();
 
 function patchTraceloopLangchainCallbackHandler(): void {
   const applyPatch = (mod: any, sourceLabel: string) => {

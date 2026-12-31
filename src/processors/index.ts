@@ -14,7 +14,7 @@ export { SerializationSpanProcessor } from "./serialization-span-processor";
 export {
   SessionSpanProcessor,
   clearSessionValues,
-  contextWithSessionValues,
+  contextWithSessionScope,
   setSessionValue,
 } from "./session-span-processor";
 export { RootInstrumentFilterProcessor } from "./root-instrument-filter-processor";
