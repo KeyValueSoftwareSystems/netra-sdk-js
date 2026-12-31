@@ -1,9 +1,10 @@
 import { AttributeValue, Attributes, Context, Span, TimeInput } from "@opentelemetry/api";
-import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { ReadableSpan, SpanProcessor, TimedEvent } from "@opentelemetry/sdk-trace-base";
 import { Config } from "../config";
 import { buildMessages, toolCallEntry } from "../instrumentation/message-builder";
-import { isTraceContentEnabled, REDACTED, sanitizeToolsForTrace } from "../instrumentation/utils";
+import { isTraceContentEnabled, REDACTED, redactToolSecrets, sanitizeToolsForTrace } from "../instrumentation/utils";
 import { NetraLogger } from "../netraLogger";
+import { isSecretName } from "../utils/secret-names";
 
 // Failsafe for third-party instrumentations (e.g. Traceloop) that still emit indexed
 // gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* keys. Those keys are folded into the
@@ -46,8 +47,8 @@ function capField(value: AttributeValue): string {
 
 /**
  * Keys that carry prompts, completions, function I/O or other user content.
- * With traceContent disabled they are dropped by the outermost setAttribute
- * wrapper, cleared at span start, and dropped again at export by
+ * With traceContent disabled they are dropped by the outermost setAttribute and
+ * addEvent wrappers, cleared at span start, and dropped again at export by
  * gateContentAttributes for attributes written directly (JS-SEC-004).
  */
 const CONTENT_KEYS = new Set<string>([
@@ -65,6 +66,12 @@ const CONTENT_KEYS = new Set<string>([
   "llm.request.suffix",
   "netra.mcp.data",
   "netra.custom.data",
+  "netra.prompt",
+  "netra.negative_prompt",
+  "db.statement",
+  "db.query.text",
+  "db.statement.parameters",
+  "url.query",
   // OpenTelemetry GenAI semantic-convention content keys. Traceloop's LangChain
   // callback handler writes these, and Traceloop 0.27 does not turn content off
   // for its LangChain instrumentation when traceContent is false.
@@ -73,7 +80,6 @@ const CONTENT_KEYS = new Set<string>([
   "gen_ai.input.messages",
   "gen_ai.output.messages",
   "gen_ai.system_instructions",
-  "gen_ai.tool.definitions",
   "gen_ai.tool.call.arguments",
   "gen_ai.tool.call.result",
 ]);
@@ -81,25 +87,69 @@ const CONTENT_KEYS = new Set<string>([
 const _AI_SDK_CONTENT_RE =
   /^ai\.(prompt(\..+)?|response\.(text|object|toolCalls|reasoning\w*)|result\.(text|object|toolCalls)|toolCall\.(args|input|result|output)|values?|embeddings?)$/;
 
+// Pinecone and Qdrant write filters, vectors and documents next to counts and ids. Only the keys
+// known to be safe are kept, so one added in a new version is not exported.
+const _VECTOR_DB_RE = /^db\.vector\./;
+const _VECTOR_DB_SAFE_RE =
+  /^db\.vector\.(table_name|(add|delete)\.count|get\.(selector|count|include_metadata|include_values)|query\.(top_k|id|include_values|include_metadata)|query\.result\.(namespace|read_units|matches_length|\d+\.(id|score)))$/;
+// Pinecone writes a match's metadata as an event, under the customer's own field names.
+const _PINECONE_METADATA_EVENT_RE = /^pinecone\.query\.result\.\d+\.metadata$/;
+
+// Recorded without their query string.
+const URL_KEYS = new Set<string>(["http.url", "http.target", "url.full"]);
+
 const GEN_AI_TOOL_DEFINITIONS = "gen_ai.tool.definitions";
+// Together AI's tool schemas, as Traceloop records them.
+const _TOOL_ARGUMENTS_RE = /^llm\.request\.functions\.\d+\.arguments$/;
+// The headers of a model call, as the Vercel AI SDK records them.
+const AI_SDK_HEADER_PREFIX = "ai.request.headers.";
 const CONTENT_PLACEHOLDERS: Readonly<Record<string, string>> = {
   input: "",
   output: "",
   conversation: "[]",
 };
 
-export function isContentAttributeKey(key: string): boolean {
+function isContentAttributeKey(key: string): boolean {
   return (
     CONTENT_KEYS.has(key) ||
     // Every field, not only role/content: they are all folded into input / output.
     _INDEXED_MESSAGE_RE.test(key) ||
-    _AI_SDK_CONTENT_RE.test(key)
+    _AI_SDK_CONTENT_RE.test(key) ||
+    (_VECTOR_DB_RE.test(key) && !_VECTOR_DB_SAFE_RE.test(key))
   );
 }
 
-function sanitizeToolDefinitionsJson(raw: string): string {
+/** What to record for one attribute with content tracing off; `undefined` to leave it out. */
+function withoutContent(key: string, value: AttributeValue | undefined): AttributeValue | undefined {
+  if (isContentAttributeKey(key)) return undefined;
+  if (URL_KEYS.has(key) && typeof value === "string") return value.split("?", 1)[0];
+  return value;
+}
+
+/** An event's attributes with content tracing off. */
+function eventAttributesWithoutContent(name: string, attrs: Attributes): Attributes {
+  if (_PINECONE_METADATA_EVENT_RE.test(name)) return {};
+  const kept: Attributes = {};
+  for (const [key, value] of Object.entries(attrs)) {
+    const safe = withoutContent(key, value);
+    if (safe !== undefined) kept[key] = safe;
+  }
+  return kept;
+}
+
+/** Hides the credentials in tool definitions and request headers, with content tracing on or off (JS-SEC-005). */
+function withoutSecrets(key: string, value: AttributeValue): AttributeValue {
+  if (key.startsWith(AI_SDK_HEADER_PREFIX)) {
+    return isSecretName(key.slice(AI_SDK_HEADER_PREFIX.length)) ? REDACTED : value;
+  }
+  const holdsTools = key === GEN_AI_TOOL_DEFINITIONS || _TOOL_ARGUMENTS_RE.test(key);
+  return holdsTools && typeof value === "string" ? redactToolJson(key, value) : value;
+}
+
+function redactToolJson(key: string, raw: string): string {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
+    if (key !== GEN_AI_TOOL_DEFINITIONS) return JSON.stringify(redactToolSecrets(parsed));
     return Array.isArray(parsed) ? JSON.stringify(sanitizeToolsForTrace(parsed)) : REDACTED;
   } catch {
     return REDACTED;
@@ -113,24 +163,28 @@ export function gateContentAttributes(
 ): Attributes | undefined {
   let out: Attributes | undefined;
   for (const [key, value] of Object.entries(attrs)) {
-    if (!contentEnabled && isContentAttributeKey(key)) {
-      const placeholder = CONTENT_PLACEHOLDERS[key];
-      if (placeholder === undefined) {
-        out ??= { ...attrs };
-        delete out[key];
-      } else if (value !== placeholder) {
-        out ??= { ...attrs };
-        out[key] = placeholder;
-      }
-    } else if (key === GEN_AI_TOOL_DEFINITIONS && typeof value === "string") {
-      const sanitized = sanitizeToolDefinitionsJson(value);
-      if (sanitized !== value) {
-        out ??= { ...attrs };
-        out[key] = sanitized;
-      }
-    }
+    let safe = value;
+    if (!contentEnabled) safe = withoutContent(key, value) ?? CONTENT_PLACEHOLDERS[key];
+    if (safe !== undefined) safe = withoutSecrets(key, safe);
+    if (safe === value) continue;
+    out ??= { ...attrs };
+    if (safe === undefined) delete out[key];
+    else out[key] = safe;
   }
   return out;
+}
+
+// Export-time gate for events that were not written through the wrapped addEvent.
+export function gateContentEvents(
+  events: TimedEvent[],
+  contentEnabled: boolean = isTraceContentEnabled(),
+): TimedEvent[] {
+  if (contentEnabled) return events;
+  return events.map((event) =>
+    event.attributes
+      ? { ...event, attributes: eventAttributesWithoutContent(event.name, event.attributes) }
+      : event,
+  );
 }
 
 type SetAttributeFn = (key: string, value: AttributeValue) => Span;
@@ -231,7 +285,9 @@ export class SpanIOProcessor implements SpanProcessor {
       const attrs = (span as any).attributes ?? {};
       if (!this._contentEnabled()) {
         for (const key of Object.keys(attrs)) {
-          if (isContentAttributeKey(key)) delete attrs[key];
+          const safe = withoutContent(key, attrs[key]);
+          if (safe === undefined) delete attrs[key];
+          else attrs[key] = safe;
         }
       }
       if (!("input" in attrs)) {
@@ -244,6 +300,7 @@ export class SpanIOProcessor implements SpanProcessor {
         span.setAttribute("conversation", JSON.stringify([]));
       }
       this._wrapSetAttribute(span);
+      this._wrapAddEvent(span);
       foldCreationAttributes(span);
     } catch (e) {
       NetraLogger.error("SpanIOProcessor.onStart failed:", e);
@@ -258,6 +315,19 @@ export class SpanIOProcessor implements SpanProcessor {
 
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  private _wrapAddEvent(span: Span): void {
+    const original = span.addEvent.bind(span);
+    span.addEvent = (name, attributesOrTime, time) => {
+      // The second argument may also be the event's time: a number, a Date or an [s, ns] pair.
+      const hasAttributes =
+        typeof attributesOrTime === "object" && !Array.isArray(attributesOrTime) && !(attributesOrTime instanceof Date);
+      if (!hasAttributes || attributesOrTime === null || this._contentEnabled()) {
+        return original(name, attributesOrTime, time);
+      }
+      return original(name, eventAttributesWithoutContent(name, attributesOrTime as Attributes), time);
+    };
   }
 
   private _wrapSetAttribute(span: Span): void {
@@ -295,13 +365,15 @@ export class SpanIOProcessor implements SpanProcessor {
       }
     };
 
-    const patched = (key: string, value: AttributeValue): Span => {
+    const patched = (key: string, rawValue: AttributeValue): Span => {
+      // Priority 0: traceContent disabled → content never reaches the span. Outside the
+      // try, whose fallback writes the value as it is.
+      const allowed = this._contentEnabled() ? rawValue : withoutContent(key, rawValue);
+      // Libraries also pass undefined, such as Traceloop for a model without a name. That is not content,
+      // and the key must stay: it marks the trace as having an LLM call.
+      if (allowed === undefined && (rawValue !== undefined || isContentAttributeKey(key))) return span;
+      const value = withoutSecrets(key, allowed as AttributeValue);
       try {
-        // Priority 0: traceContent disabled → content never reaches the span.
-        if (!this._contentEnabled() && isContentAttributeKey(key)) {
-          return span;
-        }
-
         // Priority 1: netra.root.input/output (setRootInput/setRootOutput)
         if (key === NETRA_ROOT_INPUT) {
           rootOwnsInput = true;

@@ -39,13 +39,15 @@ import { openAIInstrumentor } from "./openai";
 import { openaiAgentsInstrumentor } from "./openai-agents";
 import { typeORMInstrumentor } from "./typeorm";
 import { typeSafeInstrumentor } from "./typesafe";
+import { fetchUrlHook, incomingUrlHook, outgoingUrlHook } from "./url-hooks";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
 import {
   CompositePropagator,
+  W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from "@opentelemetry/core";
-import { NetraBaggagePropagator } from "../utils/netra-baggage-propagator";
+import { NETRA_PROPAGATOR, NetraBaggagePropagator } from "../utils/netra-baggage-propagator";
 
 // Interface for TracerProvider with addSpanProcessor method
 interface TracerProviderWithProcessors {
@@ -95,24 +97,6 @@ export function abortPendingExports(): void {
   activeOtlpExporter?.abortPending();
 }
 
-/**
- * W3C trace context plus Netra's baggage propagator. Handed to Traceloop's
- * NodeSDK, which registers it when Netra.init() starts tracing. It used to be
- * registered as soon as the module was imported, which overrode a propagator
- * the app installed later, even if Netra was never initialized (JS-SEC-011).
- */
-export function createNetraPropagator(): CompositePropagator {
-  return new CompositePropagator({
-    propagators: [new W3CTraceContextPropagator(), new NetraBaggagePropagator()],
-  });
-}
-
-/** The propagator the app registered itself, if any. */
-function appPropagator(): TextMapPropagator | undefined {
-  if (propagation.fields().length === 0) return undefined;
-  return (propagation as any)._getGlobalPropagator?.();
-}
-
 /** True once Traceloop's one-shot initialize() has run in this process. */
 let traceloopStarted = false;
 /** The TracerProvider Traceloop registered, if it became the global one. */
@@ -146,6 +130,33 @@ function removePreviousNetraProcessors(delegate: any): boolean {
   }
   netraProcessors = [];
   return true;
+}
+
+/** The propagator already registered in this process, if any. */
+function registeredPropagator(): TextMapPropagator | undefined {
+  // The API registers only once and has no public getter; without a propagator it returns one with no fields.
+  if (propagation.fields().length === 0) return undefined;
+  return (propagation as unknown as { _getGlobalPropagator?(): TextMapPropagator })._getGlobalPropagator?.();
+}
+
+/**
+ * Install Netra's propagator. One registered earlier keeps reading and writing
+ * its own headers inside it. A second copy of the SDK (ESM and CommonJS loaded
+ * together) must not wrap the first: the copy that is never initialized would
+ * apply the default policy to both.
+ */
+function installNetraPropagator(): void {
+  const existing = registeredPropagator();
+  if (existing && NETRA_PROPAGATOR in existing) return;
+  if (existing) propagation.disable();
+  propagation.setGlobalPropagator(
+    new NetraBaggagePropagator(
+      existing ??
+        new CompositePropagator({
+          propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+        }),
+    ),
+  );
 }
 
 function patchTraceloopLangchainCallbackHandler(): void {
@@ -198,6 +209,37 @@ function patchTraceloopLangchainCallbackHandler(): void {
     .catch(() => {
       // No-op: langchain instrumentation not installed or not in use
     });
+}
+
+/**
+ * Names the tool spans of a LangGraph run after the tool.
+ *
+ * Traceloop's LangChain integration replaces the callback handlers of nested
+ * runs with its own, so Netra's LangGraph handler never sees the tool calls and
+ * Traceloop records them, all as "execute_tool DynamicStructuredTool". Renaming
+ * that span keeps one span per call. Passing the calls on to Netra's handler as
+ * well would record every tool, node and model call twice.
+ */
+function nameLanggraphToolSpans(): void {
+  try {
+    const { TraceloopCallbackHandler } = require("@traceloop/instrumentation-langchain");
+    const prototype = TraceloopCallbackHandler?.prototype;
+    if (typeof prototype?.handleToolStart !== "function" || prototype.__netra_tool_names) return;
+    const original = prototype.handleToolStart;
+    // LangChain's arguments: tool, input, runId, parentRunId, tags, metadata, runName (the tool's name).
+    prototype.handleToolStart = function (...args: unknown[]) {
+      const result = original.apply(this, args); // starts the span before it returns
+      const [, , runId, , , metadata, runName] = args;
+      // LangGraph sets this on everything that runs in one of its nodes.
+      if ((metadata as { langgraph_node?: unknown } | undefined)?.langgraph_node !== undefined) {
+        this.spans?.get(runId)?.span?.updateName(`${runName || "custom"}.tool`);
+      }
+      return result;
+    };
+    prototype.__netra_tool_names = true;
+  } catch (e) {
+    NetraLogger.debug("LangGraph tool spans keep Traceloop's names:", e);
+  }
 }
 
 function disableTraceloopLangchainCallbackHandler(): void {
@@ -487,10 +529,10 @@ export function initInstrumentations(
     // endpoint is set, sending the Netra API key there and crashing the app
     // with an unhandled rejection if the host is unreachable (JS-PERF-001).
     traceloopSyncEnabled: false,
-    propagator: createNetraPropagator(),
   };
   const providerBefore = currentTracerDelegate();
-  const propagatorBefore = appPropagator();
+  // Before Traceloop starts, so its own propagator is not registered.
+  installNetraPropagator();
 
   if (!traceloopStarted) {
     // 1) Pick base exporter (Console fallback OR TrialAware(OTLP))
@@ -542,13 +584,6 @@ export function initInstrumentations(
       traceloopStarted = true;
       const providerAfter = currentTracerDelegate();
       netraTracerProvider = providerAfter !== providerBefore ? providerAfter : undefined;
-      if (netraTracerProvider && propagatorBefore) {
-        // The app's propagator stays in charge of the headers, but identity still
-        // goes only to NETRA_PROPAGATE_BAGGAGE_HOSTS and inbound identity is used
-        // only with NETRA_TRUST_INBOUND_BAGGAGE.
-        propagation.disable();
-        propagation.setGlobalPropagator(new NetraBaggagePropagator(propagatorBefore));
-      }
     }
   } finally {
     restoreTraceloopEnv();
@@ -559,8 +594,10 @@ export function initInstrumentations(
   } else {
     disableTraceloopLangchainCallbackHandler();
   }
+  if (customInstrumentModules.langgraph) nameLanggraphToolSpans();
 
   const tracerProvider = trace.getTracerProvider();
+  if (!config.traceContent) warnAboutOtherExporters(tracerProvider);
 
   // Netra's processors go only on the provider Traceloop created. When the
   // app registered its own provider first, Traceloop's could not become the
@@ -776,6 +813,8 @@ function initOpenTelemetryInstrumentations(
           const url = `${request.host ?? request.hostname ?? ""}${request.path ?? ""}`;
           return isExcludedUrl(url);
         },
+        startIncomingSpanHook: incomingUrlHook(),
+        startOutgoingSpanHook: outgoingUrlHook(),
       });
       registerInstrumentations({ instrumentations: [_httpInstrumentation] });
       if (config.debugMode) {
@@ -803,6 +842,7 @@ function initOpenTelemetryInstrumentations(
           const url = `${request.origin ?? ""}${request.path ?? ""}`;
           return isExcludedUrl(url);
         },
+        startSpanHook: fetchUrlHook,
       });
       registerInstrumentations({ instrumentations: [_undiciInstrumentation] });
       if (config.debugMode) {
@@ -860,6 +900,32 @@ function initOpenTelemetryInstrumentations(
       NetraLogger.debug("Express instrumentation not available:", e);
     }
   }
+}
+
+let warnedAboutOtherExporters = false;
+
+/**
+ * Netra keeps content out of its own processors and exporter. An exporter the
+ * app added to the same provider earlier reads spans directly, so tell the
+ * developer once that it may still get content.
+ */
+function warnAboutOtherExporters(tracerProvider: ReturnType<typeof trace.getTracerProvider>): void {
+  if (warnedAboutOtherExporters) return;
+  // OpenTelemetry has no public way to list a provider's processors or their exporters.
+  const proxy = tracerProvider as { getDelegate?(): unknown };
+  const provider = (proxy.getDelegate?.() ?? tracerProvider) as {
+    _activeSpanProcessor?: { _spanProcessors?: Array<{ _exporter?: unknown }> };
+  };
+  const processors = provider._activeSpanProcessor?._spanProcessors ?? [];
+  const hasOtherExporter = processors.some(
+    ({ _exporter }) => _exporter !== undefined && !(_exporter instanceof FilteringSpanExporter),
+  );
+  if (!hasOtherExporter) return;
+  warnedAboutOtherExporters = true;
+  NetraLogger.notice(
+    "warn",
+    "traceContent is off, but another OpenTelemetry exporter was added before Netra.init(). That exporter may still receive content, such as SQL and URL query strings. This message is shown once.",
+  );
 }
 
 /**

@@ -211,13 +211,60 @@ describe("tool definitions (JS-SEC-005)", () => {
     expect(tools).toContain('"parameters"');
   });
 
-  it("keeps only type and name when content tracing is off", () => {
+  // AC-21
+  it("keeps the full definition without credentials when content tracing is off", () => {
     vi.stubEnv("TRACELOOP_TRACE_CONTENT", "false");
     expect(JSON.parse(recordedTools())).toEqual([
-      { type: "mcp", name: "gh" },
-      { type: "mcp", name: "crm" },
-      { type: "function", name: "lookup" },
+      { type: "mcp", server_label: "gh", server_url: "https://mcp.example", headers: "[REDACTED]" },
+      { type: "mcp", server_label: "crm", connector_id: "connector_x", authorization: "[REDACTED]" },
+      { type: "function", function: { name: "lookup", parameters: { type: "object" } } },
     ]);
+  });
+
+  // The shape of a shell or container tool in the OpenAI Responses API.
+  it.each(["true", "false"])("redacts domain_secrets and other plurals, content tracing %s", (traceContent) => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", traceContent);
+    const policy = { type: "allowlist", allowed_domains: ["api.example"] };
+    const domain_secrets = [{ domain: "api.example", name: "KEY", value: "s1" }];
+    const [tool] = sanitizeToolsForTrace([
+      {
+        type: "shell",
+        environment: { type: "container_auto", network_policy: { ...policy, domain_secrets } },
+        accessTokens: ["s2"],
+        db_passwords: { main: "s3" },
+        api_keys: ["s4"],
+        apiKeys: ["s5"],
+        aws_access_keys: ["s6"],
+        secretKeys: ["s7"],
+        "private-keys": ["s8"],
+        keys: ["id"],
+      },
+    ]);
+    expect(tool).toEqual({
+      type: "shell",
+      environment: { type: "container_auto", network_policy: { ...policy, domain_secrets: REDACTED } },
+      accessTokens: REDACTED,
+      db_passwords: REDACTED,
+      api_keys: REDACTED,
+      apiKeys: REDACTED,
+      aws_access_keys: REDACTED,
+      secretKeys: REDACTED,
+      "private-keys": REDACTED,
+      keys: ["id"],
+    });
+  });
+
+  it("keeps token counts", () => {
+    const tool = {
+      type: "web_fetch",
+      max_content_tokens: 5000,
+      maxTokens: "inf",
+      MAX_TOKENS: "4096",
+      min_tokens: null,
+      budget_tokens: 1024,
+      config: { total_tokens: 7, max_output_tokens: { default: 100 } },
+    };
+    expect(sanitizeToolsForTrace([tool])).toEqual([tool]);
   });
 
   it("redacts nested and differently-cased secret keys and survives cycles", () => {

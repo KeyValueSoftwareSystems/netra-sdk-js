@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,6 +46,22 @@ describe("createLimit", () => {
     await tick();
     expect(started).toEqual([1]);
     expect(limit.activeCount).toBe(0);
+  });
+
+  it("keeps an AsyncLocalStorage value set by one task from the next task and the code that starts them", async () => {
+    const storage = new AsyncLocalStorage<number>();
+    const limit = createLimit(2);
+    const tasks = [1, 2, 3].map((n) =>
+      limit(async () => {
+        const before = storage.getStore();
+        storage.enterWith(n);
+        await tick();
+        return [before, storage.getStore()];
+      }),
+    );
+    // Before the await: on Node 20, awaiting a promise takes over the value of the task that settled it.
+    expect(storage.getStore()).toBeUndefined();
+    expect(await Promise.all(tasks)).toEqual([[undefined, 1], [undefined, 2], [undefined, 3]]);
   });
 
   it("rejects invalid concurrency", () => {

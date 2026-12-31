@@ -11,6 +11,7 @@
  *   must not leave per-trace state behind.
  */
 import {
+  Attributes,
   context,
   defaultTextMapGetter,
   defaultTextMapSetter,
@@ -43,7 +44,7 @@ import {
 import { RootSpanProcessor } from "./root-span-processor";
 import {
   clearSessionValues,
-  contextWithSessionValues,
+  contextWithSessionScope,
   SessionSpanProcessor,
   setSessionValue,
 } from "./session-span-processor";
@@ -54,7 +55,7 @@ const FORGED_BAGGAGE =
   `netra.local_blocked_spans=${encodeURIComponent('["*"]')},app.flag=keep`;
 
 function Netra_withUser<T>(userId: string, fn: () => T): T {
-  return context.with(contextWithSessionValues(context.active(), { user_id: userId }), fn);
+  return context.with(contextWithSessionScope(context.active(), { user_id: userId }), fn);
 }
 
 function randomTraceparent(): string {
@@ -192,8 +193,8 @@ describe("session identity and baggage", () => {
     }
   });
 
-  it("contextWithSessionValues scopes values and clearSessionValues removes them", async () => {
-    const ctx = contextWithSessionValues(ROOT_CONTEXT, { user_id: "scoped", session_id: "s1" });
+  it("contextWithSessionScope scopes values and clearSessionValues removes them", async () => {
+    const ctx = contextWithSessionScope(ROOT_CONTEXT, { user_id: "scoped", session_id: "s1" });
     context.with(ctx, () => tracer.startSpan("inside").end());
     tracer.startSpan("outside").end();
     expect(spans("inside")[0].attributes["netra.user_id"]).toBe("scoped");
@@ -297,7 +298,7 @@ describe("session identity and baggage", () => {
 
     exporter.reset();
     await context.with(ROOT_CONTEXT, () =>
-      Promise.all(jobs.map((job) => context.with(contextWithSessionValues(context.active(), {}), () => handle(job)))),
+      Promise.all(jobs.map((job) => context.with(contextWithSessionScope(context.active(), {}), () => handle(job)))),
     );
     expect(spans("job-1")[0].attributes["netra.user_id"]).toBe("alice");
     expect(spans("job-2")[0].attributes["netra.user_id"]).toBeUndefined();
@@ -430,6 +431,24 @@ describe("session identity and baggage", () => {
           expect(injectTo("https://api.openai.com/v1").baggage).toBeUndefined();
           expect(injectOutbound().baggage).toBeUndefined();
         });
+      });
+    });
+
+    // `fetch` records an IPv6 address with brackets, `http` without.
+    it.each(["::1", "[::1]"])("sends the session to an IPv6 host listed as %s", (entry) => {
+      configureBaggagePolicy({ propagateHosts: [entry] });
+      const sentTo = (attributes: Attributes) => {
+        const client = tracer.startSpan("GET", { kind: SpanKind.CLIENT, attributes });
+        const carrier: Record<string, string> = {};
+        propagation.inject(trace.setSpan(context.active(), client), carrier, defaultTextMapSetter);
+        client.end();
+        return carrier.baggage;
+      };
+      Netra_withUser("alice", () => {
+        expect(sentTo({ "server.address": "[::1]" })).toBe("user_id=alice");
+        expect(sentTo({ "net.peer.name": "::1" })).toBe("user_id=alice");
+        expect(sentTo({ "server.address": "[::2]" })).toBeUndefined();
+        expect(sentTo({ "net.peer.name": "::1:1" })).toBeUndefined();
       });
     });
 

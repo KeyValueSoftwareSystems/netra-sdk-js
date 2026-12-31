@@ -4,10 +4,11 @@ import { NetraLogger } from "../netraLogger";
 
 export class RootSpanProcessor implements SpanProcessor {
   /**
-   * Upper bound on tracked roots. A root that never ends (a stream nobody
-   * reads, `Netra.startSpan()` without `end()`) would otherwise stay here for
-   * the life of the process (JS-MEM-005). Past the cap the oldest root is
-   * dropped, which only costs it the annotations looked up by trace id.
+   * Upper bound on tracked roots. A root that never ends, such as the span of a
+   * stream nobody reads, would otherwise stay here for the life of the process
+   * (JS-MEM-005). Past the cap the oldest root is dropped, which only costs it
+   * the annotations looked up by trace id. This bounds only what is kept here:
+   * SessionManager also holds spans from `Netra.startSpan()` until they end.
    */
   static readonly MAX_TRACKED_ROOTS = 10_000;
 

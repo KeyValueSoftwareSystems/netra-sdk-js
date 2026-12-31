@@ -18,7 +18,7 @@ import {
 import { NetraLogger } from "./netraLogger";
 import {
   clearSessionValues,
-  contextWithSessionValues,
+  contextWithSessionScope,
   setSessionValue,
   withBlockedSpansLocal,
 } from "./processors";
@@ -447,21 +447,39 @@ export class Netra {
     SessionManager.setRootOutput(value);
   }
 
-  /** Run `fn` with the given session, user and tenant; use this for background jobs and workers. */
+  /**
+   * Run `fn`, and everything it awaits, with its own session, user and tenant,
+   * and return its result. Use it for background jobs and workers, and for
+   * parallel branches that need their own user.
+   *
+   * A missing field keeps the outer value and `""` means no value. Setters and
+   * `clearSession` inside `fn` do not affect the code outside.
+   */
   static withSession<T>(
     values: { sessionId?: string; userId?: string; tenantId?: string },
     fn: () => T,
   ): T {
-    const ctx = contextWithSessionValues(context.active(), {
-      session_id: typeof values?.sessionId === "string" ? values.sessionId : undefined,
-      user_id: typeof values?.userId === "string" ? values.userId : undefined,
-      tenant_id: typeof values?.tenantId === "string" ? values.tenantId : undefined,
+    const ctx = contextWithSessionScope(context.active(), {
+      session_id: Netra._sessionField("sessionId", values?.sessionId),
+      user_id: Netra._sessionField("userId", values?.userId),
+      tenant_id: Netra._sessionField("tenantId", values?.tenantId),
     });
     return context.with(ctx, fn);
   }
 
+  /** A field that is not a string counts as no value, so work never runs under the outer identity by mistake. */
+  private static _sessionField(field: string, value: unknown): string | undefined {
+    if (value === undefined || typeof value === "string") return value;
+    NetraLogger.notice(
+      "error",
+      `withSession: ${field} must be a string, got ${value === null ? "null" : typeof value}; no ${field} is recorded.`,
+    );
+    return "";
+  }
+
   /**
-   * Clear the session, user and tenant set for the current async context.
+   * Clear the session, user and tenant of the current request or `withSession`
+   * callback. Outside both, clears them for the rest of the current async flow.
    */
   static clearSession(): void {
     clearSessionValues();
@@ -481,7 +499,7 @@ export class Netra {
     }
   }
 
-  /** Set the session for the rest of the current async scope (a value set inside a traced function or `withSession` callback ends when it returns); in background jobs use `Netra.withSession()`. */
+  /** Set the session for the rest of the current request or `withSession` callback, wherever in it this is called. In jobs and scripts use `Netra.withSession()`. */
   static setSessionId(sessionId: string): void {
     if (typeof sessionId !== "string") {
       NetraLogger.notice("error", `setSessionId: sessionId must be a string, got ${typeof sessionId}`);
@@ -498,7 +516,7 @@ export class Netra {
     }
   }
 
-  /** Set the user for the rest of the current async scope (a value set inside a traced function or `withSession` callback ends when it returns); in background jobs use `Netra.withSession()`. */
+  /** Set the user for the rest of the current request or `withSession` callback, wherever in it this is called. In jobs and scripts use `Netra.withSession()`. */
   static setUserId(userId: string): void {
     if (typeof userId !== "string") {
       NetraLogger.notice("error", `setUserId: userId must be a string, got ${typeof userId}`);
@@ -515,7 +533,7 @@ export class Netra {
     }
   }
 
-  /** Set the tenant for the rest of the current async scope (a value set inside a traced function or `withSession` callback ends when it returns); in background jobs use `Netra.withSession()`. */
+  /** Set the tenant for the rest of the current request or `withSession` callback, wherever in it this is called. In jobs and scripts use `Netra.withSession()`. */
   static setTenantId(tenantId: string): void {
     if (typeof tenantId !== "string") {
       NetraLogger.notice("error", `setTenantId: tenantId must be a string, got ${typeof tenantId}`);

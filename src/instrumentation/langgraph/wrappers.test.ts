@@ -5,7 +5,10 @@
  * not traced. These run a real LangGraph graph.
  */
 import { context, trace } from "@opentelemetry/api";
-import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
+import { AIMessage } from "@langchain/core/messages";
+import { tool } from "@langchain/core/tools";
+import { Annotation, END, MessagesAnnotation, START, StateGraph } from "@langchain/langgraph";
+import { ToolNode } from "@langchain/langgraph/prebuilt";
 import { Span } from "@opentelemetry/api";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -163,6 +166,66 @@ describe("LangGraph instrumentation", () => {
     expect(tracing.spans(WORKFLOW)).toHaveLength(2);
     for (const span of tracing.exporter.getFinishedSpans()) {
       expect(JSON.stringify(span.attributes)).not.toContain("secret question");
+    }
+  });
+});
+
+// JS-SEC-004: a tool argument called `name` used to become the span name.
+describe("LangGraph tool span names", () => {
+  const WORD = "xylophone";
+  let tracing: ReturnType<typeof setupTracing>;
+  const instrumentor = new NetraLanggraphInstrumentor();
+
+  beforeAll(async () => {
+    tracing = setupTracing();
+    await instrumentor.instrument({ tracerProvider: tracing.provider });
+  });
+
+  afterAll(async () => {
+    await instrumentor.uninstrument();
+    await tracing.teardown();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    tracing.exporter.reset();
+  });
+
+  /** A graph whose fake model asks for the tool `lookup` once, with `{ name: WORD }`. */
+  async function runLookup(run: () => string): Promise<void> {
+    const lookup = tool(run, {
+      name: "lookup",
+      description: "Finds a record",
+      schema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+    });
+    await new StateGraph(MessagesAnnotation)
+      .addNode("model", async () => ({
+        messages: [new AIMessage({ content: "", tool_calls: [{ id: "c1", name: "lookup", args: { name: WORD } }] })],
+      }))
+      .addNode("tools", new ToolNode([lookup]))
+      .addEdge(START, "model")
+      .addEdge("model", "tools")
+      .addEdge("tools", END)
+      .compile()
+      .invoke({ messages: [] });
+  }
+
+  // AC-17
+  it.each([
+    ["on success, content on", "true", () => "found"],
+    ["on success, content off", "false", () => "found"],
+    ["on error, content on", "true", () => { throw new Error("no record"); }],
+    ["on error, content off", "false", () => { throw new Error("no record"); }],
+  ])("use the tool's name, not its input: %s", async (_label, traceContent, run) => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", traceContent);
+    await runLookup(run);
+
+    const names = tracing.exporter.getFinishedSpans().map((s) => s.name);
+    expect(names.filter((name) => name.endsWith(".tool"))).toEqual(["lookup.tool"]);
+    expect(names.join()).not.toContain(WORD);
+    if (traceContent === "false") {
+      const recorded = tracing.exporter.getFinishedSpans().map((s) => [s.attributes, s.events, s.status]);
+      expect(JSON.stringify(recorded)).not.toContain(WORD);
     }
   });
 });
