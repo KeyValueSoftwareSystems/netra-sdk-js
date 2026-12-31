@@ -4,6 +4,7 @@ import { NetraLogger } from "../netraLogger";
 import {
     assertSafeDownloadUrl,
     DownloadAgents,
+    DownloadRefusedError,
     MAX_DOWNLOAD_REDIRECTS,
     maxDownloadBytes,
 } from "./download-guard";
@@ -86,14 +87,19 @@ function _getFileDownloadTimeout(): number {
     return _cachedFileDownloadTimeoutMs;
 }
 
-/** Sends no headers of its own beyond axios' `User-Agent` and `Accept-Encoding`. */
-const downloadClient = createPrivateAxios({
-    responseType: "arraybuffer",
-    // Redirects are followed by hand, because each target needs a DNS check first.
-    maxRedirects: 0,
-    validateStatus: (status) => status >= 200 && status < 400,
-    transformResponse: [],
-});
+/**
+ * Sends no headers of its own beyond axios' `User-Agent` and `Accept-Encoding`.
+ * A function, because creating the client on import would break an app whose
+ * tests mock axios.
+ */
+const createDownloadClient = () =>
+    createPrivateAxios({
+        responseType: "arraybuffer",
+        // Redirects are followed by hand, because each target needs a DNS check first.
+        maxRedirects: 0,
+        validateStatus: (status) => status >= 200 && status < 400,
+        transformResponse: [],
+    });
 
 /**
  * Download a URL, following at most {@link MAX_DOWNLOAD_REDIRECTS} redirects.
@@ -101,6 +107,7 @@ const downloadClient = createPrivateAxios({
  * socket connects.
  */
 async function _download(downloadUrl: string, signal: AbortSignal): Promise<Buffer> {
+    const downloadClient = createDownloadClient();
     const agents = new DownloadAgents();
     try {
         let url = await assertSafeDownloadUrl(downloadUrl);
@@ -146,6 +153,16 @@ function _failureReason(error: unknown): string {
         if (error.code && !error.code.startsWith("ERR_")) return error.code;
     }
     return error instanceof Error ? error.message : String(error);
+}
+
+/** What the local log says on top of the reason, if there is more to say. */
+function _failureDetail(error: unknown, reason: string): string {
+    if (!(error instanceof Error)) return "";
+    // A refusal by the agents arrives wrapped in an AxiosError.
+    const cause = axios.isAxiosError(error) ? error.cause : undefined;
+    const refusal = [error, cause].find((e) => e instanceof DownloadRefusedError);
+    const detail = refusal ? refusal.detail : error.message;
+    return detail === reason ? "" : ` (${detail})`;
 }
 
 /**
@@ -195,9 +212,8 @@ async function _downloadSingleFile(
         }
 
         const reason = _failureReason(error);
-        const detail = error instanceof Error && error.message !== reason ? ` (${error.message})` : "";
         NetraLogger.notice("error",
-            `${LOG_PREFIX}: Failed to download file '${fileData.fileName}': ${reason}${detail}`,
+            `${LOG_PREFIX}: Failed to download file '${fileData.fileName}': ${reason}${_failureDetail(error, reason)}`,
         );
 
         throw new Error(

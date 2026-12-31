@@ -2,17 +2,13 @@
 import dns from "dns";
 import http from "http";
 import { AddressInfo } from "net";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { NetraLogger } from "../netraLogger";
 import { assertSafeDownloadUrl, checkDownloadUrl, DownloadAgents, isPrivateAddress } from "./download-guard";
 
 describe("download guard", () => {
   const saved = process.env.NETRA_OTLP_ENDPOINT;
   const savedOtel = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
-  beforeEach(() => {
-    vi.spyOn(NetraLogger, "notice").mockImplementation(() => {});
-  });
   afterEach(() => {
     if (saved === undefined) delete process.env.NETRA_OTLP_ENDPOINT;
     else process.env.NETRA_OTLP_ENDPOINT = saved;

@@ -198,14 +198,14 @@ function isTrustedHost(host: string): boolean {
 
 /**
  * A refusal. The message goes to Netra with the failed item, so it never names
- * an IP address of the app's network. The local log does.
+ * an IP address of the app's network. `detail` does, for the local log only.
  */
-function refuse(message: string, detail: string): Error {
-  NetraLogger.notice("error", `netra.simulation: refused a download: ${detail}`);
-  return new Error(`${message}; ${HOW_TO_ALLOW}`);
+export class DownloadRefusedError extends Error {
+  constructor(message: string, readonly detail: string) {
+    super(`${message}; add the host to NETRA_SIMULATION_ALLOWED_FILE_HOSTS to allow it`);
+    this.name = "DownloadRefusedError";
+  }
 }
-
-const HOW_TO_ALLOW = "add the host to NETRA_SIMULATION_ALLOWED_FILE_HOSTS to allow it";
 
 /**
  * Check the scheme and literal host of the first URL and of every redirect
@@ -224,16 +224,16 @@ export function checkDownloadUrl(raw: string): URL {
   const host = hostOf(url);
   const trusted = isTrustedHost(host);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && trusted)) {
-    throw refuse("download URL must use https", `${url.protocol}//${host} is not https`);
+    throw new DownloadRefusedError("download URL must use https", `${url.protocol}//${host} is not https`);
   }
   if (!trusted && (host === "localhost" || host.endsWith(".localhost") || isPrivateAddress(host))) {
-    throw refuse("download URL points to a private or local address", `${host} is a private or local address`);
+    throw new DownloadRefusedError("download URL points to a private or local address", `${host} is a private or local address`);
   }
   return url;
 }
 
 function privateAddressError(host: string, address: string): Error {
-  return refuse(
+  return new DownloadRefusedError(
     `download URL host ${host} resolves to a private address`,
     `${host} resolves to the private address ${address}`,
   );

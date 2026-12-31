@@ -333,6 +333,7 @@ describe("runSimulation attachments", () => {
         const files = await serve((_request, res) => redirect(res, 302, target));
         const { error } = await runWithAttachment(position === "first" ? target : `${files.url}/a.txt`);
         expect(error).toContain("resolves to a private address");
+        expect(loggedText()).toContain("resolves to the private address 127.0.0.1");
         expect(tls.connections).toEqual({ plain: 0, tls: 0 });
     });
 
@@ -359,7 +360,10 @@ describe("runSimulation attachments", () => {
         expect(reasons).toHaveLength(1);
         expect(reasons[0]).toContain("Failed to download file 'a.txt'");
         expect(reasons[0]).not.toContain(address);
-        expect(loggedText()).toContain(address);
+        const downloadLines = loggedText().split("\n").filter((line) => /download/.test(line) && !line.includes("Task failed"));
+        expect(downloadLines).toHaveLength(1);
+        expect(downloadLines[0]).toContain(address);
+        notice.mock.calls.length = 0;
     }
 
     it("refuses a file over NETRA_SIMULATION_MAX_FILE_BYTES", async () => {
