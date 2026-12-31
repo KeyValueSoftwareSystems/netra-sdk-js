@@ -168,7 +168,7 @@ Track user sessions and add custom context to your traces.
 ```typescript
 import { Netra } from "netra-sdk";
 
-// Set identity for the rest of the current async scope
+// Set identity for the rest of the current request
 Netra.setUserId("user-123");
 Netra.setSessionId("session-abc");
 Netra.setTenantId("tenant-xyz");
@@ -192,7 +192,9 @@ Netra.setCustomEvent("user_feedback", {
 
 Call these after `Netra.init()`.
 
-**In a web server**, call the setters while handling a request, for example in middleware or at the start of the route handler. The values apply to the rest of the current async scope of that request. A value set inside a traced function (a decorated method or a `Netra.startActiveSpan()` callback) or inside a `Netra.withSession()` callback ends when that function returns, so set identity before calling traced helpers, or wrap the work in `Netra.withSession()`.
+**In a web server**, call the setters while handling a request, for example in middleware or at the start of the route handler. The values apply to every span started later in that request, wherever you set them: in middleware, an awaited helper, a NestJS guard or a traced function. Values set at startup do not apply to requests. Parallel branches of one request share the values, so use `Netra.withSession()` for a branch that needs its own user.
+
+This needs the HTTP instrument with `@opentelemetry/instrumentation-http` installed. Without it, add `app.use(netraExpressMiddleware())` before your own middleware.
 
 **In background jobs, queue workers or scripts**, use `Netra.withSession()` for each job, so every job is recorded under its own user and session:
 
@@ -205,6 +207,10 @@ for (const job of jobs) {
 await Promise.all(jobs.map((job) => Netra.withSession({ userId: job.userId }, () => handle(job))));
 ```
 
+In `Netra.withSession()`, a field you leave out keeps the outer value, and `""` means no value. Setters called inside the callback don't affect the code outside it. `Netra.clearSession()` removes all three values from the current request or callback.
+
+Outside a request and `Netra.withSession()`, a setter applies only to the current async flow, and a value set inside an awaited helper is lost when the helper returns. Work that outlives a request, such as a timer started while handling it, keeps that request's values, so wrap it in `Netra.withSession()` too.
+
 If your app sets up its own OpenTelemetry context manager, use `Netra.withSession()` everywhere.
 
 ### Sharing sessions across your services
@@ -215,6 +221,31 @@ By default, the user, session and tenant are recorded only in the service that s
 |---|---|---|
 | `NETRA_PROPAGATE_BAGGAGE_HOSTS` | the service making the call | Comma-separated hosts that should receive the user, session and tenant, for example `orders.internal,corp.net`. Subdomains are included. Covers calls made with `http`, `https` and `fetch`, and needs the HTTP instrument enabled with `@opentelemetry/instrumentation-http` installed (plus `@opentelemetry/instrumentation-undici` for `fetch`). |
 | `NETRA_TRUST_INBOUND_BAGGAGE=true` | the service receiving the call | Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly. |
+
+Set both, or the session breaks at the second service. Values that the receiving service sets itself win over the caller's. The Python SDK uses the same variables, so Python and TypeScript services can share a session.
+
+If your app registers its own OpenTelemetry propagator, do it before loading Netra. Netra then wraps it and keeps its headers working. The wrapped propagator must support the `baggage` header to share a session.
+
+## 🔒 Turning content tracing off
+
+With `Netra.init({ traceContent: false })` or `NETRA_TRACE_CONTENT=false`, Netra records how your app runs without what was said or stored:
+
+| Not recorded | Still recorded |
+|---|---|
+| Prompts, replies, instructions, reasoning text | Model, token counts, cost, timings, finish reasons, ids |
+| Inputs and outputs of decorated functions, LangGraph graphs and nodes | Function, agent, graph and tool names |
+| Tool-call arguments and results, MCP data, OpenAI Agents custom span data | Tool definitions, with credentials hidden, and stop sequences |
+| Values passed to `setInput`, `setOutput`, `setRootInput`, `setRootOutput`, `addConversation`, `setPrompt`, `setNegativePrompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content |
+| SQL text and SQL parameters | Database system, name, operation and row count |
+| URL query strings | HTTP method, status, host and path. **Private values in the path are still sent** |
+| Vector database query vectors, filters, documents, metadata and result values | Table name, namespace, counts, `top_k`, ids and scores |
+| OpenAI Agents `error.data` | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
+| | The metadata your application attaches to an OpenAI Agents run (`netra.agents.metadata`) |
+
+- **Evaluations and simulations** always send a task's output to Netra, because that is their purpose.
+- **Other exporters:** if your app adds its own OpenTelemetry exporter before `Netra.init()`, that exporter may still receive content. Netra warns once when it finds one.
+
+With content tracing on or off, credentials in tool definitions are recorded as `[REDACTED]`, and `user:pass@` and secret parameters in URLs (such as `api_key`, `token`, `code` and `sig`) as `REDACTED`.
 
 ## 🔄 Custom Span Tracking
 
@@ -326,7 +357,7 @@ You can configure the SDK using environment variables:
 | `NETRA_API_KEY` | API Key for Netra Platform |
 | `NETRA_APP_NAME` | Name of your application |
 | `NETRA_ENV` | Environment (e.g., prod, dev) |
-| `NETRA_TRACE_CONTENT` | Capture prompt/completion content (default: true) |
+| `NETRA_TRACE_CONTENT` | Record prompts, replies, SQL and other content (default: true). See [Turning content tracing off](#-turning-content-tracing-off) |
 | `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Your internal hosts that should receive the user, session and tenant (default: none) |
 | `NETRA_TRUST_INBOUND_BAGGAGE` | Use the user, session and tenant sent by your other services (default: false) |
 

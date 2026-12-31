@@ -9,17 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
-- **Sharing a session across your services is now opt-in.** The user, session and tenant are no longer sent to other services, and values sent by a calling service are no longer used. If one request passes through several of your services and you want them all recorded under the same session, set `NETRA_PROPAGATE_BAGGAGE_HOSTS` on the calling service and `NETRA_TRUST_INBOUND_BAGGAGE=true` on the receiving service. See "Sharing sessions across your services" in the README.
+- **Identity crosses services only by opt-in on both sides.** The calling service must list the receiver in `NETRA_PROPAGATE_BAGGAGE_HOSTS`, and the receiving service must set `NETRA_TRUST_INBOUND_BAGGAGE=true`. Until both are set, the session breaks at the second service. Older versions ignore both variables, so set them before upgrading.
+- **A tenant or user set once at startup no longer applies to every request.** Set it in middleware, for each request. There is no automatic fallback, because a process-wide value is what recorded requests under the wrong customer.
+- **In jobs, workers and scripts, wrap each job in `Netra.withSession()`.** Otherwise jobs that run in parallel can pick up each other's identity.
+- **A value set anywhere in a request now applies to the rest of that request**, also when it is set inside an awaited helper or a traced function. Parallel branches of one request share it. Use `withSession` for a branch with its own user.
+- **`traceContent: false` removes more**: SQL, URL query strings, vector database content, `setPrompt` / `setNegativePrompt`, and anything passed to `setInput`, `setOutput`, `setRootInput`, `setRootOutput` or `addConversation`.
+- **Secrets in recorded URLs are replaced with `REDACTED`**, with content on or off.
+- **LangGraph tool spans are named after the tool.** Most were called `custom.tool`. Update `blockedSpans` patterns that match the old name.
 - **Call the identity setters after `Netra.init()`.** `setSessionId`, `setUserId` and `setTenantId` called before `Netra.init()` now apply only to the current span, and Netra prints a one-time warning.
-- **Set identity before entering traced functions.** `setSessionId`, `setUserId` and `setTenantId` apply to the rest of the current async scope. A value set inside a decorated method, a `Netra.startActiveSpan()` callback or a `Netra.withSession()` callback ends when that function returns, so spans started after it no longer carry it. Call the setters in middleware or before calling traced helpers, or wrap the work in `Netra.withSession()`.
-- **Use `Netra.withSession()` in background jobs.** In queue workers, cron jobs and scripts, wrap each job in `Netra.withSession()` so each job is recorded under its own user and session.
-- **`traceContent: false` now hides all content.** This includes values passed to `setInput`, `setOutput`, `setRootInput` and `setRootOutput`, attributes passed when a span is started, and the arguments and return values of decorated functions. If you rely on those with content tracing off, turn content tracing on.
 - **Baggage named `session_id`, `user_id`, `tenant_id`, `custom_keys` or `custom.*`** is now treated as Netra identity: it is sent only to hosts in `NETRA_PROPAGATE_BAGGAGE_HOSTS`, and the values sent by a calling service are used only with `NETRA_TRUST_INBOUND_BAGGAGE=true`. `custom.<key>` entries listed in `custom_keys` are still recorded as `netra.custom.<key>`. Other baggage is passed on unchanged.
 
 ### Added
 
 - **`Netra.withSession()`**: Runs a callback with the given user, session and tenant. Everything traced inside it is recorded under those values.
-- **`Netra.clearSession()`**: Clears the user, session and tenant for the current request.
+- **`Netra.clearSession()`**: Clears the user, session and tenant for the current request or `Netra.withSession()` callback.
+- **Warning About Other Exporters**: With `traceContent: false`, Netra warns once if your app added its own OpenTelemetry exporter before `Netra.init()`, because that exporter may still receive content.
 - **`NETRA_PROPAGATE_BAGGAGE_HOSTS`**: Comma-separated hosts, and their subdomains, that receive the user, session and tenant on calls made with `http`, `https` and `fetch`. Requires the HTTP instrument; Netra warns at startup if it is set while HTTP tracing is off.
 - **`NETRA_TRUST_INBOUND_BAGGAGE`**: Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly.
 
@@ -33,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **One Shape for Tool Calls**: A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: `@google/genai` requests record earlier function calls and responses in `contents` as JSON text inside the message, and `@google/generative-ai` requests record only the text parts of earlier turns. Before, tool calls in `output` were `tool` entries without the id, assistant tool-call messages in a Chat Completions request were dropped, and Anthropic tool results held `{tool_use_id, content, is_error}`. A Chat Completions choice's `finish_reason` is recorded on its last entry.
 - **Mistral Inline Images and Documents**: Base64 images and documents in Mistral message chunks are recorded as `[image]` / `[file]`, as on OpenAI decision spans.
 - **Requests From Other Services Are Their Own Root**: When a request arrives from another traced service, its first span here is now the root of that request. `setRootInput`, `setRootOutput` and the LLM-call marker now work for these requests, and two requests arriving on the same trace each keep their own root.
-- **Content Tracing Off Covers Every Integration**: With `traceContent: false`, prompts, completions, tool arguments and results, and function inputs and outputs are kept out of traces for every integration, including LangGraph, OpenAI Agents and Vercel AI SDK telemetry. Tool definitions are reduced to each tool's type and name.
+- **Content Tracing Off Covers Every Integration**: With `traceContent: false`, prompts, completions, tool arguments and results, and function inputs and outputs are kept out of traces for every integration, including LangGraph, OpenAI Agents and Vercel AI SDK telemetry. So are SQL, URL query strings, vector database filters, documents and metadata, content in span events, and the `data` of an OpenAI Agents error. Tool definitions are still recorded, with their credentials hidden. See "Turning content tracing off" in the README.
 - **No Prompt Requests to Traceloop**: The SDK no longer fetches prompts from Traceloop's prompt registry. Use `Netra.prompts.getPrompt()` for prompts.
+- **An Existing Propagator Is Kept**: If your app registers an OpenTelemetry propagator before loading Netra, Netra now wraps it, so its headers keep working and Netra's identity rules apply too. Before, Netra's own propagator was not installed in that case.
 - **Dependencies**: `p-limit` is no longer a dependency.
 
 ### Fixed
@@ -46,8 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
 - **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
 - **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
-- **Identity Stays With Its Request**: A user, session or tenant set while handling one request no longer applies to later requests that set none.
+- **Identity Stays With Its Request**: A user, session or tenant set while handling one request no longer applies to later requests that set none. Test items and simulated conversations that run in parallel each keep their own.
 - **Credentials Hidden in Tool Definitions**: Recorded tool definitions hide credentials under keys such as `headers`, `authorization`, `*_token`, `*_secret`, `*_key` and `password`. URLs keep only their scheme and host, so tokens in a URL's path or query are not recorded.
+- **Secrets Hidden in URLs**: `user:pass@` and the values of secret parameters such as `api_key`, `token`, `code` and `sig` are recorded as `REDACTED` in the URLs of incoming and outgoing `http`, `https` and `fetch` requests.
+- **LangGraph Tool Span Names**: A tool span is named `<tool name>.tool`. Before, a tool argument called `name` could become the span's name.
+- **Content Filter Fails Closed**: If the content filter fails on a span, that span is exported without attributes and events, and the rest of the batch is unchanged.
 - **Test Runs Link to Their Session**: Test-run items are linked to the session set with `Netra.setSessionId()` or `Netra.withSession()`.
 - **Span Blocking Stays Local**: `withBlockedSpansLocal` blocks spans only in the service that calls it.
 - **CommonJS on Older Node Versions**: Loading the SDK with `require()` no longer fails on Node 18, Node 20 before 20.19 and Node 22 before 22.12.
