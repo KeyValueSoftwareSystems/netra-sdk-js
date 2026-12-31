@@ -143,6 +143,7 @@ async getSessionStats(
     }
 
     let cursor: string | undefined = undefined;
+    const seenCursors = new Set<string>();
 
     while (true) {
       const result = await this.getSessionStats(
@@ -166,6 +167,15 @@ async getSessionStats(
       if (!result.hasNextPage) {
         break;
       }
+
+      // Asking again with a cursor already used would loop forever.
+      if (!result.nextCursor || seenCursors.has(result.nextCursor)) {
+        NetraLogger.notice("warn",
+          "netra.dashboard: session stats reported more results without a new cursor; stopping",
+        );
+        break;
+      }
+      seenCursors.add(result.nextCursor);
 
       cursor = result.nextCursor;
     }

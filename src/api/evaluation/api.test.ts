@@ -332,3 +332,36 @@ describe("Evaluation dataset writes", () => {
     });
   });
 });
+
+describe("Evaluation.runTestSuite concurrency", () => {
+  it("runs at most maxConcurrency evaluators at once", async () => {
+    const evaluation = new Evaluation(new Config());
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      waitForSpanIngestion: async () => true,
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    let running = 0;
+    let mostAtOnce = 0;
+    let evaluated = 0;
+    const evaluator = {
+      config: { name: "check", label: "Check", scoreType: "boolean" },
+      evaluate: async () => {
+        mostAtOnce = Math.max(mostAtOnce, ++running);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        running--;
+        evaluated++;
+        return { evaluatorName: "check", result: true, isPassed: true };
+      },
+    };
+    const items = Array.from({ length: 20 }, (_, i) => ({ input: `q${i}` }));
+
+    const result = await evaluation.runTestSuite("suite", { items } as never, async () => "answer", [evaluator], 2);
+
+    expect(result?.items).toHaveLength(20);
+    expect(evaluated).toBe(20);
+    expect(mostAtOnce).toBe(2);
+  });
+});

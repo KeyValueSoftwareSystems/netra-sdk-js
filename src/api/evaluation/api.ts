@@ -305,6 +305,9 @@ export class Evaluation {
     NetraLogger.info("netra.evaluation: Initiated test run");
 
     const semaphore = new Semaphore(Math.max(1, maxConcurrency));
+    // Evaluators have their own limit: each waits up to 60 s for its span, and
+    // would hold up the tasks if both shared one.
+    const evaluatorSemaphore = new Semaphore(Math.max(1, maxConcurrency));
     const results: Array<Record<string, any>> = [];
     const bgEvalTasks: Promise<void>[] = [];
     let completedItems = 0;
@@ -321,6 +324,7 @@ export class Evaluation {
           evaluators,
           results,
           bgEvalTasks,
+          evaluatorSemaphore,
         );
 
         completedItems += 1;
@@ -388,6 +392,7 @@ export class Evaluation {
    * @param evaluators Optional list of evaluators
    * @param results List to append results to
    * @param bgEvalTasks List to append background evaluation tasks to
+   * @param evaluatorSemaphore Limits how many items are evaluated at once
    */
   private async executeItemPipeline(
     runId: string,
@@ -397,6 +402,7 @@ export class Evaluation {
     evaluators: any[] | undefined,
     results: Array<Record<string, any>>,
     bgEvalTasks: Promise<void>[],
+    evaluatorSemaphore: Semaphore,
   ): Promise<{ status: string }> {
     const spanName = `TestRun.${runName}`;
 
@@ -427,7 +433,9 @@ export class Evaluation {
       );
 
       if (evaluators && ctx.status === "completed") {
-        const evalTask = this.runEvaluatorsForItem(runId, ctx, evaluators);
+        const evalTask = evaluatorSemaphore.run(() =>
+          this.runEvaluatorsForItem(runId, ctx, evaluators),
+        );
         bgEvalTasks.push(evalTask);
       }
 
