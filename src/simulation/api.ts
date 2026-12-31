@@ -31,6 +31,7 @@ import { executeTask, validateSimulationInputs } from "./utils";
 
 const LOG_PREFIX = "netra.simulation";
 const SPAN_NAME = "Netra.Simulation.TestRun";
+const DEFAULT_MAX_TURNS = 50;
 
 
 export interface SimulationOptions {
@@ -39,21 +40,17 @@ export interface SimulationOptions {
     task: BaseTask;
     context?: Record<string, any>;
     maxConcurrency?: number;  // default: 5
+    /**
+     * Most turns one conversation may take, a positive whole number (default: 50).
+     * A conversation that passes it fails. A lower limit set in the scenario still applies.
+     */
+    maxTurns?: number;
     hooks?: SimulationHooks;
 }
 
 /**
  * Public API for running multi-turn conversation simulations.
  */
-
-const DEFAULT_MAX_CONVERSATION_TURNS = 100;
-
-/** Most turns one simulated conversation may take (NETRA_SIMULATION_MAX_TURNS). */
-function maxConversationTurns(): number {
-    const value = Number(process.env.NETRA_SIMULATION_MAX_TURNS);
-    return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CONVERSATION_TURNS;
-}
-
 export class Simulation {
     private _config: Config;
     private _client: SimulationHttpClient;
@@ -84,10 +81,11 @@ export class Simulation {
             task,
             context,
             maxConcurrency = 5,
+            maxTurns = DEFAULT_MAX_TURNS,
             hooks,
         } = options;
 
-        if (!validateSimulationInputs(datasetId, task)) {
+        if (!validateSimulationInputs(datasetId, task, maxTurns)) {
             return null;
         }
 
@@ -257,6 +255,7 @@ export class Simulation {
                     simulationItems,
                     task,
                     maxConcurrency,
+                    maxTurns,
                     hooks,
                     sharedContext,
                     setupContexts,
@@ -287,6 +286,7 @@ export class Simulation {
         runItems: SimulationItem[],
         task: BaseTask,
         maxConcurrency: number,
+        maxTurns: number,
         hooks: SimulationHooks | undefined,
         sharedContext: Record<string, any> | null,
         setupContexts: Map<string, Record<string, any> | null>,
@@ -307,7 +307,7 @@ export class Simulation {
             limit(async () => {
                 const setupContext = setupContexts.get(runItem.runItemId) ?? null;
                 const result = await inItemScope(runItem.runItemId, () =>
-                    this._executeConversation(runId, runItem, task, hooks, setupContext),
+                    this._executeConversation(runId, runItem, task, maxTurns, hooks, setupContext),
                 );
 
                 if (result.success) {
@@ -443,6 +443,7 @@ export class Simulation {
         runId: string,
         runItem: SimulationItem,
         task: BaseTask,
+        maxTurns: number,
         hooks: SimulationHooks | undefined,
         setupContext: Record<string, any> | null,
     ): Promise<ConversationResult> {
@@ -451,19 +452,17 @@ export class Simulation {
         let turnId = initialTurnId;
         let sessionId: string | null = null;
         let rawFiles: FileData[] = initialFiles ?? [];
-        const maxTurns = maxConversationTurns();
 
         for (let turn = 1; ; turn++) {
-            // The backend decides when a conversation ends; this bounds a
-            // conversation it never stops (JS-PERF-011).
             if (turn > maxTurns) {
-                const errorMsg = `Conversation exceeded ${maxTurns} turns (NETRA_SIMULATION_MAX_TURNS)`;
+                const errorMsg = `Conversation did not stop within maxTurns (${maxTurns})`;
                 NetraLogger.notice("error", `${LOG_PREFIX}: ${errorMsg}, run_item_id=${runItemId}`);
                 await this._client.reportFailure(runId, runItemId, errorMsg);
                 const itemResult: ConversationResult = { runItemId, success: false, error: errorMsg, turnId };
                 await this._runAfterHooks(runId, runItemId, datasetItemId, hooks, itemResult as any, setupContext);
                 return itemResult;
             }
+
             const span = new SpanWrapper(
                 SPAN_NAME,
                 { [Config.TRACE_ORIGIN_KEY]: Config.TRACE_ORIGIN_EVALUATION },
@@ -516,7 +515,7 @@ export class Simulation {
                     return itemResult;
                 }
 
-                if (!response.nextTurnId || response.nextUserMessage === undefined || response.nextUserMessage === null) {
+                if (!response.nextTurnId || response.nextUserMessage === undefined) {
                     throw new Error("Conversation response has no next turn and did not stop");
                 }
                 message = response.nextUserMessage;

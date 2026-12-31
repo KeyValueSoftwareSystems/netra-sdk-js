@@ -8,7 +8,6 @@ import { Config } from "../../config";
 import { NetraLogger } from "../../netraLogger";
 import { contextWithSessionScope } from "../../processors/session-span-processor";
 import { SpanWrapper } from "../../span-wrapper";
-import { createLimit, LimitFunction } from "../../utils/concurrency-limit";
 import { EvaluationHttpClient } from "./client";
 import {
   AddDatasetItemResponse,
@@ -308,9 +307,9 @@ export class Evaluation {
     NetraLogger.info("netra.evaluation: Initiated test run");
 
     const semaphore = new Semaphore(Math.max(1, maxConcurrency));
-    // Evaluator runs (each polls for span ingestion for up to 60 s) share the
-    // run's concurrency limit instead of all starting at once (JS-PERF-010).
-    const evalLimit = createLimit(Math.max(1, maxConcurrency));
+    // Evaluators have their own limit next to the tasks. Waiting for a span is
+    // not part of it, or slow ingestion would hold up the whole suite.
+    const evaluatorSemaphore = new Semaphore(Math.max(1, maxConcurrency));
     const results: Array<Record<string, any>> = [];
     const bgEvalTasks: Promise<void>[] = [];
     let completedItems = 0;
@@ -321,7 +320,7 @@ export class Evaluation {
         const ctx = this.createItemContext(idx, item);
         // Items run in parallel, so each gets its own session scope.
         const itemResult = await context.with(contextWithSessionScope(context.active()), () =>
-          this.executeItemPipeline(runId, name, ctx, task, evaluators, results, bgEvalTasks, evalLimit),
+          this.executeItemPipeline(runId, name, ctx, task, evaluators, results, bgEvalTasks, evaluatorSemaphore),
         );
 
         completedItems += 1;
@@ -389,6 +388,7 @@ export class Evaluation {
    * @param evaluators Optional list of evaluators
    * @param results List to append results to
    * @param bgEvalTasks List to append background evaluation tasks to
+   * @param evaluatorSemaphore Limits how many items are evaluated at once
    */
   private async executeItemPipeline(
     runId: string,
@@ -398,7 +398,7 @@ export class Evaluation {
     evaluators: any[] | undefined,
     results: Array<Record<string, any>>,
     bgEvalTasks: Promise<void>[],
-    evalLimit: LimitFunction,
+    evaluatorSemaphore: Semaphore,
   ): Promise<{ status: string }> {
     const spanName = `TestRun.${runName}`;
 
@@ -429,7 +429,11 @@ export class Evaluation {
       );
 
       if (evaluators && ctx.status === "completed") {
-        const evalTask = evalLimit(() => this.runEvaluatorsForItem(runId, ctx, evaluators));
+        const evalTask = this.client
+          .waitForSpanIngestion(ctx.spanId)
+          .then(() =>
+            evaluatorSemaphore.run(() => this.runEvaluatorsForItem(runId, ctx, evaluators)),
+          );
         bgEvalTasks.push(evalTask);
       }
 
@@ -494,8 +498,6 @@ export class Evaluation {
     ctx: ItemContext,
     evaluators: any[],
   ): Promise<void> {
-    await this.client.waitForSpanIngestion(ctx.spanId);
-
     const evaluatorResults: Array<Record<string, any>> = [];
     for (const evaluator of evaluators) {
       try {

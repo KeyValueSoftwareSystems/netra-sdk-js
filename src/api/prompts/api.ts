@@ -23,6 +23,7 @@ export class Prompts {
   /** Clear all cached prompt entries. */
   clearCache(): void {
     this.cache.clear();
+    this.inFlight.clear();
   }
 
   /**
@@ -41,8 +42,7 @@ export class Prompts {
 
     const label = params.label ?? "production";
     const useCache = params.useCache === true;
-    // JSON keeps name and label apart: with a ":" join, name "a:b" + label
-    // "c" and name "a" + label "b:c" shared one entry (JS-SEC-023).
+    // JSON keeps names and labels that contain ":" apart.
     const cacheKey = `prompt:${JSON.stringify([params.name, label])}`;
 
     if (!useCache) {
@@ -54,22 +54,25 @@ export class Prompts {
       return cached;
     }
 
-    // Concurrent misses for the same key share one request instead of each
-    // fetching the prompt (JS-PERF-015).
-    let pending = this.inFlight.get(cacheKey);
-    if (!pending) {
-      pending = this.fetchPrompt(params.name, label)
-        .then((data) => {
-          if (data !== null) this.cache.set(cacheKey, data, params.cacheTtl);
-          return data;
-        })
-        .finally(() => this.inFlight.delete(cacheKey));
-      this.inFlight.set(cacheKey, pending);
+    // Concurrent misses share one request, and each caller gets its own copy.
+    const shared = this.inFlight.get(cacheKey);
+    if (shared) {
+      return structuredClone(await shared);
     }
-    const data = await pending;
-    if (data === null) return null;
-    // Each caller gets its own copy from the cache, as a cache hit does.
-    return this.cache.get(cacheKey) ?? structuredClone(data);
+
+    // clearCache() forgets the request, so an answer that arrives later is not cached.
+    const isCurrent = () => this.inFlight.get(cacheKey) === request;
+    const request: Promise<PromptResponse | null> = this.fetchPrompt(params.name, label)
+      .then((data) => {
+        if (data !== null && isCurrent()) this.cache.set(cacheKey, data, params.cacheTtl);
+        return data;
+      })
+      .finally(() => {
+        if (isCurrent()) this.inFlight.delete(cacheKey);
+      });
+    this.inFlight.set(cacheKey, request);
+    // The cache and the waiting callers copy the answer before this caller gets it.
+    return request;
   }
 
   private async fetchPrompt(name: string, label: string): Promise<PromptResponse | null> {

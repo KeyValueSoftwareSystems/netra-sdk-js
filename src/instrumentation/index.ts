@@ -509,7 +509,7 @@ export function initInstrumentations(
   // Debug: Log configuration being used
   NetraLogger.debug("Netra SDK Configuration:");
   NetraLogger.debug(`  App Name: ${config.appName}`);
-  NetraLogger.debug(`  OTLP Endpoint: ${config.otlpEndpoint || "(default - localhost:3002)"}`);
+  NetraLogger.debug(`  OTLP Endpoint: ${config.otlpEndpoint ? withoutCredentials(config.otlpEndpoint) : "(default - localhost:3002)"}`);
   NetraLogger.debug(`  API Key: ${config.apiKey ? "***" + config.apiKey.slice(-4) : "(not set)"}`);
   NetraLogger.debug(`  Trace Content: ${config.traceContent}`);
   NetraLogger.debug(`  Enable Scrubbing: ${config.enableScrubbing}`);
@@ -526,8 +526,8 @@ export function initInstrumentations(
     silenceInitializationMessage: !config.debugMode,
     // Netra has its own prompts API and never uses Traceloop's prompt registry.
     // Left on, Traceloop fetches prompts from api.traceloop.com whenever no
-    // endpoint is set, sending the Netra API key there and crashing the app
-    // with an unhandled rejection if the host is unreachable (JS-PERF-001).
+    // endpoint is set, sending the Netra API key there, and a failure is an
+    // unhandled rejection. Set here, it also wins over TRACELOOP_SYNC_ENABLED.
     traceloopSyncEnabled: false,
   };
   const providerBefore = currentTracerDelegate();
@@ -759,6 +759,18 @@ export function isOutboundHttpInstrumented(): boolean {
   return _httpInstrumentation !== null || _undiciInstrumentation !== null;
 }
 
+/** The endpoint for a log line. It can hold a user and password, or a token in its query. */
+function withoutCredentials(endpoint: string): string {
+  try {
+    const { protocol, host, pathname } = new URL(endpoint);
+    // Without a scheme, "user:password@host" parses as the scheme "user:" and a path.
+    if (protocol === "http:" || protocol === "https:") return `${protocol}//${host}${pathname}`;
+  } catch {
+    // Reported below.
+  }
+  return "(not a valid http or https URL)";
+}
+
 function initOpenTelemetryInstrumentations(
   config: Config,
   resolved: Set<NetraInstruments>,
@@ -773,7 +785,7 @@ function initOpenTelemetryInstrumentations(
       netraHost = new URL(config.otlpEndpoint).host;
     }
   } catch {
-    NetraLogger.debug(`OTEL_NODE_EXCLUDED_URLS: malformed otlpEndpoint '${config.otlpEndpoint}', skipping host-based exclusion`);
+    NetraLogger.debug("OTEL_NODE_EXCLUDED_URLS: the endpoint is not a valid URL, skipping host-based exclusion");
   }
 
   // Comma-separated regex patterns (unanchored search). Precompiled once;

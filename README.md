@@ -350,6 +350,25 @@ const shortLived = await Netra.models.getModelPricing({
 
 > **Note**: Cached pricing may be stale for up to the TTL after dashboard edits. Use `useCache: false` when you need the latest values immediately. `Netra.shutdown()` clears in-memory caches.
 
+## 🎭 Simulations
+
+`Netra.simulation.runSimulation()` plays the scenarios of a dataset against your agent. A conversation that has not stopped after `maxTurns` turns (default: 50) fails:
+
+```typescript
+const result = await Netra.simulation.runSimulation({
+  name: "Refund flow",
+  datasetId: "dataset-id",
+  task: new MyAgentTask(), // extends BaseTask
+  maxTurns: 100,
+});
+```
+
+A lower turn limit set in the scenario still applies.
+
+Attachments are downloaded only over `https` and from public addresses. To allow a host that uses `http` or a private address, list it in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+
+Simulation calls and downloads use the proxy in `HTTP_PROXY` and `HTTPS_PROXY`, but not the settings of your app's global `axios`. A name that local DNS can't resolve is passed to the proxy, which resolves it. If the proxy resolves a name to a different address than local DNS does, the SDK can't check that address, so block internal addresses in the proxy as well.
+
 ## 🔧 Environment Variables
 
 You can configure the SDK using environment variables:
@@ -365,8 +384,11 @@ You can configure the SDK using environment variables:
 | `NETRA_TRUST_INBOUND_BAGGAGE` | Use the user, session and tenant sent by your other services (default: false) |
 | `NETRA_TRACE_DB_PARAMETERS` | Record database query parameter values on TypeORM spans (default: false). Takes effect only while content capture is on; otherwise only the parameter count is recorded |
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Time limit in ms for sending one batch of spans, retries included (default: 10000; falls back to `OTEL_EXPORTER_OTLP_TIMEOUT`) |
-| `NETRA_SIMULATION_MAX_TURNS` | Most turns one simulated conversation may take before it is marked failed (default: 100) |
-| `NETRA_SIMULATION_MAX_FILE_BYTES` | Largest simulation attachment downloaded, in bytes (default: 52428800, 50 MiB). Attachments must use https and may not point to private or local addresses |
+| `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` | Comma-separated hosts from which simulation attachments may be downloaded over `http` or from a private address. Each entry is a hostname or IP address, without scheme or port. Subdomains are included (default: empty) |
+| `NETRA_SIMULATION_MAX_FILE_BYTES` | Largest simulation attachment, in bytes (default: 52428800, which is 50 MiB) |
+| `NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT` | Time limit for downloading one simulation attachment, in seconds (default: 30) |
+| `NETRA_SIMULATION_TIMEOUT` | Time limit for one simulation API call, in seconds (default: 10) |
+| `NETRA_EVALUATION_TIMEOUT` | Time limit for one evaluation API call, in seconds (default: 10, and 60 for `getDataset`) |
 
 ## 🔒 Security Notes
 

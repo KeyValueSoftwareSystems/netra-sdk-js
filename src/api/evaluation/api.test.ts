@@ -332,3 +332,97 @@ describe("Evaluation dataset writes", () => {
     });
   });
 });
+
+describe("Evaluation.runTestSuite concurrency", () => {
+  it("runs an item's evaluators only once its span has arrived", async () => {
+    const evaluation = new Evaluation(new Config());
+    const events: string[] = [];
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      waitForSpanIngestion: async (spanId) => {
+        expect(spanId).toMatch(/^[0-9a-f]{16}$/);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        events.push("span arrived");
+        return true;
+      },
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    const evaluate = () => {
+      events.push("evaluated");
+      return { evaluatorName: "check", result: true, isPassed: true };
+    };
+
+    await evaluation.runTestSuite(
+      "suite",
+      { items: [{ input: "q" }] } as never,
+      async () => "answer",
+      [{ config: { name: "check", label: "Check", scoreType: "boolean" }, evaluate }],
+    );
+
+    expect(events).toEqual(["span arrived", "evaluated"]);
+  });
+
+  it("does not hold an evaluator slot while waiting for a span", async () => {
+    const evaluation = new Evaluation(new Config());
+    let waiting = 0;
+    let spansArrived: () => void = () => {};
+    const arrival = new Promise<void>((resolve) => (spansArrived = resolve));
+    const evaluate = vi.fn(() => ({ evaluatorName: "check", result: true, isPassed: true }));
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      // No span arrives until all 10 items wait, which needs more than the 2 slots.
+      waitForSpanIngestion: async () => {
+        if (++waiting === 10) spansArrived();
+        await arrival;
+        return true;
+      },
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    const items = Array.from({ length: 10 }, (_, i) => ({ input: `q${i}` }));
+
+    await evaluation.runTestSuite(
+      "suite",
+      { items } as never,
+      async () => "answer",
+      [{ config: { name: "check", label: "Check", scoreType: "boolean" }, evaluate }],
+      2,
+    );
+
+    expect(evaluate).toHaveBeenCalledTimes(10);
+  });
+
+  it("runs at most maxConcurrency evaluators at once", async () => {
+    const evaluation = new Evaluation(new Config());
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      waitForSpanIngestion: async () => true,
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    let running = 0;
+    let mostAtOnce = 0;
+    let evaluated = 0;
+    const evaluator = {
+      config: { name: "check", label: "Check", scoreType: "boolean" },
+      evaluate: async () => {
+        mostAtOnce = Math.max(mostAtOnce, ++running);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        running--;
+        evaluated++;
+        return { evaluatorName: "check", result: true, isPassed: true };
+      },
+    };
+    const items = Array.from({ length: 20 }, (_, i) => ({ input: `q${i}` }));
+
+    const result = await evaluation.runTestSuite("suite", { items } as never, async () => "answer", [evaluator], 2);
+
+    expect(result?.items).toHaveLength(20);
+    expect(evaluated).toBe(20);
+    expect(mostAtOnce).toBe(2);
+  });
+});

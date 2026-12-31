@@ -6,6 +6,7 @@ import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
+import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect, resolveApiUrl } from "../utils/redirects";
 
 export interface HttpClientConfig {
   baseUrl: string;
@@ -21,17 +22,31 @@ export interface HttpResponse<T = any> {
 
 const MAX_GET_ATTEMPTS = 3;
 const RETRY_BASE_MS = 500;
-const MAX_REDIRECTS = 3;
-/** API responses larger than this are rejected rather than buffered. */
-const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+/** A response this client refuses. Asking again would give the same one, so it is not retried. */
+class RefusedResponseError extends Error {}
+
+/** Free the connection of a response that will not be read. A failure to cancel changes nothing for the caller. */
+async function discardBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => {});
+}
+
+function parseJson<T>(text: string): T {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new RefusedResponseError("the response is not valid JSON");
+  }
+}
 
 /** Read a response body as text, failing once it passes `maxBytes`. */
 async function readBodyCapped(response: Response, maxBytes: number): Promise<string> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`response of ${declared} bytes exceeds the ${maxBytes}-byte limit`);
+    await discardBody(response);
+    throw new RefusedResponseError(`response of ${declared} bytes exceeds the ${maxBytes}-byte limit`);
   }
   if (!response.body) return "";
   const reader = response.body.getReader();
@@ -43,11 +58,12 @@ async function readBodyCapped(response: Response, maxBytes: number): Promise<str
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => {});
-      throw new Error(`response exceeds the ${maxBytes}-byte limit`);
+      throw new RefusedResponseError(`response exceeds the ${maxBytes}-byte limit`);
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  // As response.json() does, this drops a leading byte order mark, which JSON.parse refuses.
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 export class NetraHttpClient {
@@ -93,7 +109,7 @@ export class NetraHttpClient {
     return headers;
   }
 
-  private getTimeout(envVar: string, defaultValue: number): number {
+  protected getTimeout(envVar: string, defaultValue: number): number {
     const envValue = process.env[envVar];
     if (!envValue) {
       return defaultValue;
@@ -131,7 +147,8 @@ export class NetraHttpClient {
 
   async get<T = any>(
     path: string | null,
-    params?: Record<string, string | number | undefined>
+    params?: Record<string, string | number | undefined>,
+    timeoutSeconds: number = this.timeout,
   ): Promise<HttpResponse<T>> {
     if (!this.initialized) {
       NetraLogger.notice("error", "netra: HTTP client is not initialized");
@@ -141,17 +158,17 @@ export class NetraHttpClient {
       return { data: {} as T, status: 0, ok: false };
     }
 
-    const url = new URL(path, this.baseUrl);
-    if (params) {
-      Object.entries(params).forEach(([key, value]) => {
-        if (value !== undefined && value !== null) {
-          url.searchParams.append(key, String(value));
-        }
-      });
-    }
-
     try {
-      return await this.request<T>("GET", url);
+      const url = resolveApiUrl(path, this.baseUrl);
+      if (params) {
+        Object.entries(params).forEach(([key, value]) => {
+          if (value !== undefined && value !== null) {
+            url.searchParams.append(key, String(value));
+          }
+        });
+      }
+
+      return await this.request<T>("GET", url, undefined, timeoutSeconds);
     } catch (error) {
       NetraLogger.notice("error", `netra: GET ${path} failed:`, error);
       return { data: {} as T, status: 0, ok: false };
@@ -170,9 +187,8 @@ export class NetraHttpClient {
       return { data: {} as T, status: 0, ok: false };
     }
 
-    const url = new URL(path, this.baseUrl);
-
     try {
+      const url = resolveApiUrl(path, this.baseUrl);
       return await this.request<T>("POST", url, body ? JSON.stringify(body) : undefined);
     } catch (error) {
       NetraLogger.notice("error", `netra: POST ${path} failed:`, error);
@@ -181,68 +197,78 @@ export class NetraHttpClient {
   }
 
   /**
-   * One API call within `this.timeout` seconds, body read included
-   * (JS-PERF-009). GETs are retried on network errors, 429 and 502/503/504;
-   * POSTs are not, since they may not be idempotent. Redirects are followed
-   * only within the API's own origin, so `x-api-key` never reaches another
-   * host (JS-SEC-017).
+   * One API call within `timeoutSeconds`, including retries, redirects
+   * and reading the body. A GET is retried after a network error and after
+   * 429, 502, 503 and 504. A POST is not, since it may not be idempotent.
    */
-  private async request<T>(method: "GET" | "POST", url: URL, body?: string): Promise<HttpResponse<T>> {
-    const deadline = Date.now() + this.timeout * 1000;
+  private async request<T>(
+    method: "GET" | "POST",
+    url: URL,
+    body: string | undefined,
+    timeoutSeconds: number = this.timeout,
+  ): Promise<HttpResponse<T>> {
+    const deadline = Date.now() + timeoutSeconds * 1000;
     const maxAttempts = method === "GET" ? MAX_GET_ATTEMPTS : 1;
-    let lastError: unknown;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(
+      () => controller.abort(new DOMException(`timed out after ${timeoutSeconds}s`, "AbortError")),
+      timeoutSeconds * 1000,
+    );
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), remaining);
-      try {
-        const response = await this.fetchSameOrigin(url, {
-          method,
-          headers: injectTraceContextHeaders(this.headers),
-          body,
-          signal: controller.signal,
-        });
-        const text = await readBodyCapped(response, MAX_RESPONSE_BYTES);
-        if (method === "GET" && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts) {
-          lastError = new Error(`HTTP ${response.status}`);
-        } else {
-          return {
-            data: (text ? JSON.parse(text) : {}) as T,
-            status: response.status,
-            ok: response.ok,
-          };
+    try {
+      for (let attempt = 1; ; attempt++) {
+        const wait = Math.round(RETRY_BASE_MS * 2 ** (attempt - 1) * (0.8 + Math.random() * 0.4));
+        const canRetry = attempt < maxAttempts && Date.now() + wait < deadline;
+        try {
+          const response = await this.fetchWithRedirects(method, url, body, controller.signal);
+          if (!canRetry || !RETRYABLE_STATUSES.has(response.status)) {
+            const text = await readBodyCapped(response, MAX_API_RESPONSE_BYTES);
+            return { data: parseJson<T>(text), status: response.status, ok: response.ok };
+          }
+          await discardBody(response);
+        } catch (error) {
+          if (controller.signal.aborted) throw controller.signal.reason;
+          if (!canRetry || error instanceof RefusedResponseError) throw error;
         }
-      } catch (error) {
-        lastError = error;
-        if (controller.signal.aborted || attempt >= maxAttempts) break;
-      } finally {
-        // Always cleared: a timer left armed after a failed request kept the
-        // process alive for up to the full timeout.
-        clearTimeout(timeoutId);
+        await new Promise((resolve) => setTimeout(resolve, wait));
       }
-      const wait = Math.round(RETRY_BASE_MS * 2 ** (attempt - 1) * (0.8 + Math.random() * 0.4));
-      if (Date.now() + wait >= deadline) break;
-      await new Promise((resolve) => setTimeout(resolve, wait));
+    } finally {
+      // Also after a failure: a timer left armed keeps the process alive.
+      clearTimeout(timeoutId);
     }
-    throw lastError ?? new Error(`timed out after ${this.timeout}s`);
   }
 
-  private async fetchSameOrigin(url: URL, init: RequestInit): Promise<Response> {
-    let current = url;
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const response = await fetch(current.toString(), { ...init, redirect: "manual" });
-      if (response.status < 300 || response.status >= 400) return response;
-      const location = response.headers.get("location");
+  private async fetchWithRedirects(
+    method: string,
+    url: URL,
+    body: string | undefined,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    for (let redirects = 0; ; redirects++) {
+      const response = await fetch(url.toString(), {
+        method,
+        headers: injectTraceContextHeaders(this.headers),
+        body,
+        signal,
+        redirect: "manual",
+      });
+      const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
       if (!location) return response;
-      const next = new URL(location, current);
-      if (next.origin !== current.origin) {
-        throw new Error(`refusing to follow a redirect to another origin (${next.origin})`);
+
+      await discardBody(response);
+      if (redirects === MAX_API_REDIRECTS) {
+        throw new RefusedResponseError(`more than ${MAX_API_REDIRECTS} redirects`);
       }
-      current = next;
+      try {
+        url = resolveApiRedirect(location, url);
+      } catch (error) {
+        throw new RefusedResponseError(error instanceof Error ? error.message : String(error));
+      }
+      if (response.status === 303) {
+        method = "GET";
+        body = undefined;
+      }
     }
-    throw new Error("too many redirects");
   }
 
   /**

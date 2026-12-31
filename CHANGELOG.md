@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **Simulated conversations stop after 50 turns.** Before, there was no limit. A scenario that needs more must pass `maxTurns` to `Netra.simulation.runSimulation()`.
+- **Attachments on a private address or plain `http` are refused.** List the host in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+- **Time limits now include receiving the data.** Before, they ended when the response started. If large responses or files need longer on your network, raise the limit: `NETRA_EVALUATION_TIMEOUT` for evaluation calls (default: 10 s, and 60 s for `getDataset`), `NETRA_SIMULATION_TIMEOUT` for simulation calls (default: 10 s) and `NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT` for each attachment (default: 30 s). All three are in seconds.
+- **Simulations no longer use your app's axios settings.** Default headers, interceptors, agents and a proxy set on the global `axios` don't apply to simulation calls and attachment downloads. For a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. For a private certificate authority, set `NODE_EXTRA_CA_CERTS`.
 - **Identity crosses services only by opt-in on both sides.** The calling service must list the receiver in `NETRA_PROPAGATE_BAGGAGE_HOSTS`, and the receiving service must set `NETRA_TRUST_INBOUND_BAGGAGE=true`. Until both are set, the session breaks at the second service. Older versions ignore both variables, so set them before upgrading.
 - **A tenant or user set once at startup no longer applies to every request.** Set it in middleware, for each request. There is no automatic fallback, because a process-wide value is what recorded requests under the wrong customer.
 - **In jobs, workers and scripts, wrap each job in `Netra.withSession()`.** Otherwise jobs that run in parallel can pick up each other's identity. The same goes for requests when HTTP tracing is off: without `netraExpressMiddleware()`, a user set in one request can be recorded on others, so add the middleware or wrap each request in `Netra.withSession()`.
@@ -27,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Warning About Other Exporters**: With `traceContent: false`, Netra warns once if your app added its own OpenTelemetry exporter before `Netra.init()`, because that exporter may still receive content.
 - **`NETRA_PROPAGATE_BAGGAGE_HOSTS`**: Comma-separated hosts, and their subdomains, that receive the user, session and tenant on calls made with `http`, `https` and `fetch`. Requires the HTTP instrument; Netra warns at startup if it is set while HTTP tracing is off.
 - **`NETRA_TRUST_INBOUND_BAGGAGE`**: Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly.
+- **`maxTurns` for Simulations**: `Netra.simulation.runSimulation({ maxTurns })` sets the most turns one conversation may take (default: 50). A conversation that passes it fails, and the `after` hooks still run. A value that is not a positive whole number logs an error and returns `null` before a run is created.
+- **Attachment Settings**: `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` lists the hosts from which attachments may be downloaded over `http` or from a private address. `NETRA_SIMULATION_MAX_FILE_BYTES` sets the largest attachment (default: 50 MiB).
 
 ### Removed
 
@@ -85,9 +91,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Re-initializing Replaces Netra's Processors**: Each `Netra.init()` after `Netra.shutdown()` added another full set of span processors. The previous set is now replaced. The `LocalFilteringSpanProcessor` registered on the provider is now the one configured with `blockedSpans` and shared with the exporter, so blocked spans' children are reparented as intended (JS-MEM-008).
 - **Bounded Streamed Choices**: A streamed `choice.index` of 128 or more, or an invalid one, is ignored instead of growing the choices array up to it (JS-MEM-009).
 - **Google GenAI Chat History Read Only With Content Tracing**: `Chat.getHistory()`, which may copy the whole history, is no longer called when content tracing is off (JS-PERF-013).
-- **Prompt Cache**: Names and labels containing `:` no longer share a cache entry, and concurrent `getPrompt` calls for a missing entry share one request (JS-SEC-023, JS-PERF-015).
 - **Safe Export Error Logs**: Error text from the trace endpoint is capped at 200 characters and its control characters are escaped, so a collector cannot inject or flood log lines (JS-SEC-024).
 - **Fewer Side Effects in Other Libraries**: The filter that removes Traceloop's LangChain callback is installed only when Traceloop patched LangChain, and the Mistral instrumentation no longer passes the app's `MISTRAL_API_KEY` to the throwaway client it builds to find constructors (JS-SEC-025).
+- **API Time Limit Covers the Whole Call**: The time limit of an API call now includes reading the response and following redirects, so a response that never ends no longer hangs the app. The same goes for a simulation attachment. A failed call leaves no timer that keeps the process alive.
+- **API Reads Are Retried**: `GET` requests are tried up to 3 times, within the time limit, after network errors and the statuses 429, 502, 503 and 504. `POST` requests are still sent once.
+- **Evaluators Respect `maxConcurrency`**: `evaluation.runTestSuite` evaluates at most `maxConcurrency` items at once. Evaluators have their own limit next to the tasks, so up to twice `maxConcurrency` operations run. Waiting for an item's span does not count. Before, evaluators had no limit.
+- **Session Statistics Stop Paging**: `dashboard.iterSessionStats` stops with a warning when a page reports more results without a new cursor. Before, it requested the same page forever.
+- **Prompt Cache**: Prompt names and labels that contain `:` no longer share a cache entry, and concurrent requests for a prompt that is not cached yet share one API call.
+- **Invalid Endpoint**: With an endpoint that is not a URL, API calls return their normal failure value instead of throwing.
+
+### Security
+
+- **Netra Key No Longer Sent to Traceloop**: If `NETRA_API_KEY` was set but no endpoint was, `Netra.init()` made the Traceloop library, which the SDK uses internally, request prompts from `api.traceloop.com` with your Netra API key in the `Authorization` header. If that request failed, the app got an unhandled rejection. The SDK no longer makes this request, whatever `TRACELOOP_SYNC_ENABLED` is set to. If you ran the SDK with `NETRA_API_KEY` set and without `NETRA_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, create a new Netra API key and delete the old one.
+- **API Key Stays on the Netra Host**: API calls follow a redirect only on the same origin, or from `http` to `https` on the same host, and at most 3 times. Before, API calls sent `x-api-key` to any host a redirect named, including dataset, prompt and simulation calls.
+- **Simulation Attachments Are Checked**: Attachments are downloaded only from public addresses over `https`, unless the host is allowed. The address is checked again when connecting and for each redirect. URLs with credentials are refused. Internal IP addresses are not included in the failure sent to Netra.
+- **App Credentials Stay in the App**: Default headers and interceptors that your app sets on the global `axios` are no longer applied to simulation calls and attachment downloads. Before, an `Authorization` header set there was also sent to the file host.
+- **No Credentials in Logs**: API calls, including simulations, with an endpoint such as `https://user:password@host` fail without printing the password, and debug mode prints the endpoint without it.
+- **Response Size Limit**: API responses over 50 MiB are refused.
 
 ## [1.14.0] - 2026-12-02
 
