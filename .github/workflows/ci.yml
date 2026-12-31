@@ -36,9 +36,11 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
         env:
-          # Fake key and a closed local port, so no test reaches the real Netra service.
+          # No test may contact Netra's or Traceloop's servers: a fake key, a closed
+          # local port, and Traceloop's prompt sync (api.traceloop.com) turned off.
           NETRA_API_KEY: fake-key
           NETRA_OTLP_ENDPOINT: http://127.0.0.1:9
+          TRACELOOP_SYNC_ENABLED: "false"
       - run: npm run build
 
   audit:
