@@ -1,44 +1,14 @@
 /** Apps that set up OpenTelemetry, or load another copy of the SDK, before Netra. Separate processes, because both are registered once per process. */
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-let outDir: string;
+import { buildSdk, bundleFixture, makeOutDir, runScript } from "./__fixtures__/built-sdk";
 
-/** Bundles a fixture inside node_modules, so that the SDK's dependencies resolve from there. */
-function bundle(name: string): string {
-  const outfile = join(outDir, `${name}.mjs`);
-  execFileSync(join(process.cwd(), "node_modules", ".bin", "esbuild"), [
-    join(process.cwd(), "src", "__fixtures__", `${name}.ts`),
-    "--bundle",
-    "--format=esm",
-    "--platform=node",
-    "--target=node18",
-    "--packages=external",
-    `--outfile=${outfile}`,
-    "--log-level=error",
-  ]);
-  return outfile;
-}
+const outDir = makeOutDir();
+afterAll(() => outDir.remove());
 
-function run(file: string, args: string[] = [], env: Record<string, string> = {}) {
-  const { stdout, stderr, status } = spawnSync(process.execPath, [file, ...args], {
-    encoding: "utf8",
-    timeout: 60_000,
-    env: { PATH: process.env.PATH, NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9", ...env },
-  });
-  expect(status, stderr).toBe(0);
-  return { stdout, stderr };
-}
-
-beforeAll(() => {
-  const cache = join(process.cwd(), "node_modules", ".cache");
-  mkdirSync(cache, { recursive: true });
-  outDir = mkdtempSync(join(cache, "netra-existing-otel-"));
-});
-
-afterAll(() => rmSync(outDir, { recursive: true, force: true }));
+const bundle = (name: string) => bundleFixture(name, outDir.path);
+const run = (file: string, args: string[] = [], env: Record<string, string> = {}) =>
+  runScript(file, args, { NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9", ...env });
 
 describe("a propagator registered before Netra is loaded", () => {
   // AC-14
@@ -84,9 +54,7 @@ describe("a CommonJS copy of the SDK loaded before the app initializes the ES mo
   let built: string;
 
   beforeAll(() => {
-    built = join(outDir, "sdk");
-    execFileSync(join(process.cwd(), "node_modules", ".bin", "tsup"), ["--no-dts", "--no-clean", "--out-dir", built, "--silent"]);
-    writeFileSync(join(built, "package.json"), '{"type":"module"}');
+    built = buildSdk(outDir.path);
   }, 60_000);
 
   function runBothCopies(env: Record<string, string>) {

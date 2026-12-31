@@ -166,6 +166,37 @@ function patchTraceloopLangchainCallbackHandler(): void {
     });
 }
 
+/**
+ * Names the tool spans of a LangGraph run after the tool.
+ *
+ * Traceloop's LangChain integration replaces the callback handlers of nested
+ * runs with its own, so Netra's LangGraph handler never sees the tool calls and
+ * Traceloop records them, all as "execute_tool DynamicStructuredTool". Renaming
+ * that span keeps one span per call. Passing the calls on to Netra's handler as
+ * well would record every tool, node and model call twice.
+ */
+function nameLanggraphToolSpans(): void {
+  try {
+    const { TraceloopCallbackHandler } = require("@traceloop/instrumentation-langchain");
+    const prototype = TraceloopCallbackHandler?.prototype;
+    if (typeof prototype?.handleToolStart !== "function" || prototype.__netra_tool_names) return;
+    const original = prototype.handleToolStart;
+    // LangChain's arguments: tool, input, runId, parentRunId, tags, metadata, runName (the tool's name).
+    prototype.handleToolStart = function (...args: unknown[]) {
+      const result = original.apply(this, args); // starts the span before it returns
+      const [, , runId, , , metadata, runName] = args;
+      // LangGraph sets this on everything that runs in one of its nodes.
+      if ((metadata as { langgraph_node?: unknown } | undefined)?.langgraph_node !== undefined) {
+        this.spans?.get(runId)?.span?.updateName(`${runName || "custom"}.tool`);
+      }
+      return result;
+    };
+    prototype.__netra_tool_names = true;
+  } catch (e) {
+    NetraLogger.debug("LangGraph tool spans keep Traceloop's names:", e);
+  }
+}
+
 function disableTraceloopLangchainCallbackHandler(): void {
   try {
     const callbackManagerModule = require("@langchain/core/callbacks/manager");
@@ -494,6 +525,7 @@ export function initInstrumentations(
   } else {
     disableTraceloopLangchainCallbackHandler();
   }
+  if (customInstrumentModules.langgraph) nameLanggraphToolSpans();
 
   // ---- rest stays same ----
   const tracerProvider = trace.getTracerProvider();
