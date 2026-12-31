@@ -34,12 +34,8 @@ export function createLimit(concurrency: number): LimitFunction {
     new Promise<T>((resolve, reject) => {
       queue.push(() => {
         active++;
-        let result: Promise<T>;
-        try {
-          result = Promise.resolve(fn());
-        } catch (e) {
-          result = Promise.reject(e);
-        }
+        // In its own async context, so an `enterWith()` in one task doesn't reach the next one or the caller.
+        const result = Promise.resolve().then(fn);
         result.then(resolve, reject).finally(() => {
           active--;
           next();
