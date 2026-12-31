@@ -129,7 +129,7 @@ export class SessionManager {
     try {
       const span = trace.getActiveSpan();
       if (span?.isRecording()) {
-        span.setAttribute(key, typeof value === "string" ? value : safeStringify(value));
+        span.setAttribute(key, typeof value === "string" ? value : safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }));
       } else {
         NetraLogger.warn(`setAttributeOnActiveSpan: no recording span for key '${key}'`);
       }
@@ -147,7 +147,7 @@ export class SessionManager {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.input",
-        safeStringify(value),
+        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
       );
     } catch (e) {
       NetraLogger.error("setInput failed:", e);
@@ -163,7 +163,7 @@ export class SessionManager {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.output",
-        safeStringify(value),
+        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
       );
     } catch (e) {
       NetraLogger.error("setOutput failed:", e);
@@ -179,7 +179,7 @@ export class SessionManager {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
         "netra.root.input",
-        safeStringify(value),
+        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
       );
     } catch (e) {
       NetraLogger.error("setRootInput failed:", e);
@@ -195,7 +195,7 @@ export class SessionManager {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
         "netra.root.output",
-        safeStringify(value),
+        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
       );
     } catch (e) {
       NetraLogger.error("setRootOutput failed:", e);

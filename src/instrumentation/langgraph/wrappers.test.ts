@@ -13,6 +13,7 @@ import { Span } from "@opentelemetry/api";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setupTracing } from "../../__fixtures__/llm-test-utils";
+import { serializeAttribute } from "../../utils/serialization";
 import { NetraLanggraphInstrumentor } from "./index";
 import { setLlmRequestAttributes, setToolAttributes } from "./utils";
 
@@ -75,6 +76,22 @@ describe("LangGraph instrumentation", () => {
     expect(chunks).toEqual([{ respond: { answer: "answer to 2+2" } }]);
     const [span] = tracing.spans(WORKFLOW);
     expect(span.attributes["netra.entity.output"]).toContain("answer to 2+2");
+  });
+
+  // C-AC14
+  it("records a question of 200,000 characters as valid JSON", async () => {
+    await graph.invoke({ question: "x".repeat(200_000) });
+
+    const [span] = tracing.spans(WORKFLOW);
+    for (const key of ["netra.entity.input", "netra.entity.output"]) {
+      const recorded = String(span.attributes[key]);
+      expect(recorded.length).toBeLessThanOrEqual(60_000);
+      expect(JSON.stringify(JSON.parse(recorded))).toContain("xxxxxxxxxx");
+      // What the serialization processor then exports.
+      const exported = String(serializeAttribute(recorded, 30_000));
+      expect(exported.length).toBeLessThanOrEqual(30_000);
+      expect(JSON.stringify(JSON.parse(exported))).toContain("xxxxxxxxxx");
+    }
   });
 
   it("stream() returns LangGraph's stream, so getReader() still works", async () => {

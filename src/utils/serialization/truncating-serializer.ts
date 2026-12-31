@@ -175,7 +175,8 @@ export function serializeAttribute(
     }
   }
 
-  const serialized = safeStringify(value);
+  // Twice the limit is enough for the cut below to leave valid JSON that fills it.
+  const serialized = safeStringify(value, { maxLength: maxSize * 2 });
   return truncateString(serialized, maxSize);
 }
 

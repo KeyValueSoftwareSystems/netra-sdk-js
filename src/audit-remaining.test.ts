@@ -49,6 +49,43 @@ describe("safeStringify (MEM-007, PERF-012)", () => {
     expect(performance.now() - t0).toBeLessThan(500);
   });
 
+  // C-AC14
+  it("reads at most 1,000 items of a long array with a limit of 1,000 characters", () => {
+    let reads = 0;
+    const items = new Proxy(Array.from({ length: 1_000_000 }, (_, i) => i % 10), {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const out = safeStringify({ items }, { maxLength: 1000 });
+    expect(reads).toBeGreaterThan(100);
+    expect(reads).toBeLessThanOrEqual(1000);
+    expect(out.length).toBeLessThanOrEqual(1000);
+    const parsed = JSON.parse(out);
+    expect(parsed.items.filter((item: unknown) => item === "[TRUNCATED]")).toEqual(["[TRUNCATED]"]);
+    expect(parsed.items[parsed.items.length - 1]).toBe("[TRUNCATED]");
+  });
+
+  it("gives valid JSON within the limit, however the value is nested", () => {
+    const text = "quote \" newline \n emoji \u{1F600} ";
+    const deep = (n: number): unknown => (n === 0 ? text.repeat(20) : { [`key${n}`]: [deep(n - 1), n, null, undefined, 1.5e-7, text] });
+    for (let maxLength = 60; maxLength < 3000; maxLength += 37) {
+      const out = safeStringify(deep(6), { maxLength });
+      expect(out.length).toBeLessThanOrEqual(maxLength);
+      expect(() => JSON.parse(out)).not.toThrow();
+    }
+  });
+
+  it("serializes like JSON.stringify", () => {
+    const value = {
+      date: new Date(0), nested: [undefined, NaN, { gone: undefined, kept: null }], "k\"ey": new String("boxed"),
+      map: new Map([[1, 2]]), custom: { toJSON: (key: string) => `at ${key}` }, 7: "seven",
+    };
+    expect(safeStringify(value)).toBe(JSON.stringify(value));
+    expect(safeStringify(value, { maxLength: 10_000 })).toBe(JSON.stringify(value));
+  });
+
   it("still serializes ordinary values exactly", () => {
     const value = { a: 1, b: "two", c: [true, null], d: { e: 1.5 } };
     expect(safeStringify(value)).toBe(JSON.stringify(value));
