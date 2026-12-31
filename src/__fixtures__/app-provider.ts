@@ -3,12 +3,12 @@
  * call, and prints how often each exporter got them.
  *
  * PROVIDER: "app" (the app registered its own before), "closed" (the app's can't
- * take span processors) or "netra" (none). BATCH: "1" for the batching exporter.
+ * take span processors), "otel1" (the app's is of OpenTelemetry 1) or "netra" (none). BATCH: "1" for the batching exporter.
  */
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { context, trace, TracerProvider } from "@opentelemetry/api";
 import { resourceFromAttributes } from "@opentelemetry/resources";
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { BasicTracerProvider, InMemorySpanExporter, ReadableSpan, SimpleSpanProcessor, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import OpenAI from "openai";
 
 import { startCollector } from "./collector";
@@ -24,7 +24,36 @@ const appProvider = new BasicTracerProvider({
 if (process.env.PROVIDER !== "netra") {
   context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
   const closed: TracerProvider = { getTracer: (name, version) => appProvider.getTracer(name, version) };
-  trace.setGlobalTracerProvider(process.env.PROVIDER === "closed" ? closed : appProvider);
+  const providers: Record<string, TracerProvider> = { app: appProvider, closed, otel1: otel1Provider() };
+  trace.setGlobalTracerProvider(providers[process.env.PROVIDER ?? "app"]);
+}
+
+/** The fields of a version 1 span and provider that differ from version 2. */
+function otel1Provider() {
+  const processors: SpanProcessor[] = [new SimpleSpanProcessor(memory)];
+  const asOtel1Span = (span: ReadableSpan): ReadableSpan =>
+    Object.create(span, {
+      instrumentationScope: { value: undefined },
+      instrumentationLibrary: { value: span.instrumentationScope },
+      parentSpanContext: { value: undefined },
+      parentSpanId: { value: span.parentSpanContext?.spanId },
+    });
+  const provider = new BasicTracerProvider({
+    spanProcessors: [
+      {
+        onStart: (span, parentContext) => processors.forEach((p) => p.onStart(span, parentContext)),
+        onEnd: (span) => processors.forEach((p) => p.onEnd(asOtel1Span(span))),
+        shutdown: async () => {},
+        forceFlush: async () => void (await Promise.all(processors.map((p) => p.forceFlush()))),
+      },
+    ],
+  });
+  return {
+    getTracer: provider.getTracer.bind(provider),
+    forceFlush: provider.forceFlush.bind(provider),
+    activeSpanProcessor: { _spanProcessors: processors },
+    addSpanProcessor: (processor: SpanProcessor) => void processors.push(processor),
+  };
 }
 
 const { Netra } = await import("../index");

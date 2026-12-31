@@ -5,6 +5,7 @@
 import { context, propagation, TextMapPropagator, trace } from "@opentelemetry/api";
 import {
   ConsoleSpanExporter,
+  ReadableSpan,
   SpanExporter,
   SpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
@@ -982,17 +983,30 @@ function warnAboutOtherExporters(provider: unknown): void {
   );
 }
 
+/** A span of an OpenTelemetry 1 provider, with the fields that version 2 renamed. */
+function withVersion2Fields(span: ReadableSpan): ReadableSpan {
+  if (span.instrumentationScope) return span;
+  const { instrumentationLibrary, parentSpanId } = span as unknown as { instrumentationLibrary: unknown; parentSpanId?: string };
+  return Object.create(span, {
+    instrumentationScope: { value: instrumentationLibrary },
+    parentSpanContext: { value: parentSpanId && { ...span.spanContext(), spanId: parentSpanId }, writable: true },
+  });
+}
+
 /** The exporter that sends to Netra, or prints spans when no endpoint is set. */
 function createExporter(config: Config, localFiltering: LocalFilteringSpanProcessor): SpanExporter {
   activeOtlpExporter = config.otlpEndpoint
     ? new TrialAwareOTLPExporter({ url: config.formatOtlpEndpoint(), headers: config.headers })
     : undefined;
-  return new FilteringSpanExporter(
+  const exporter = new FilteringSpanExporter(
     activeOtlpExporter ?? new ConsoleSpanExporter(),
     config.blockedSpans ?? [],
     // The same map the processor fills, so children of blocked spans get a new parent.
     localFiltering.blockedParentMap,
   );
+  const exportSpans = exporter.export.bind(exporter);
+  exporter.export = (spans, done) => exportSpans(spans.map(withVersion2Fields), done);
+  return exporter;
 }
 
 /**

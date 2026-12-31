@@ -27,6 +27,14 @@ describe.each([["each span at once", ""], ["in batches", "1"]])("exporting %s", 
     });
   }, 60_000);
 
+  it("does the same for a provider of OpenTelemetry 1", () => {
+    expect(run({ PROVIDER: "otel1", BATCH })).toMatchObject({
+      netra: { app: 1, llm: 1, password: 0 },
+      app: { app: 1, llm: 1, password: false },
+      warnings: 0,
+    });
+  }, 60_000);
+
   // C-AC7
   it("sends each span once after init and shutdown were called four times", () => {
     expect(run({ PROVIDER: "netra", BATCH }).netra).toEqual({ app: 1, llm: 1, password: 0 });
