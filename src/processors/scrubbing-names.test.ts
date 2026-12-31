@@ -44,6 +44,7 @@ const everywhere = (value: unknown) => ({ attribute: value, event: value, input:
 describe("scrubbing by name", () => {
   it.each(["key", "token", "stripe_key", "ssh_key", "openai.key", "github_token", "accessToken", "dbPassword", "client_secret", "auth", "auth.sort_key", "passwords",
     "password1", "db.password2", "api_key1", "OPENAI_KEY2", "oauth", "oauth_verifier", "oauth2", "authcode", "passwordhash", "privatekeypem", "clientsecrets", "setcookie", "access_tokens2",
+    "basicauth", "httpauth", "proxyauth", "userauth", "sessioncookie", "sessioncookies", "dbpwd", "proxyauthorization",
   ])(
     "hides the value of %s",
     (name) => expect(record(name, "abc")).toEqual(everywhere(HIDDEN)),
@@ -52,8 +53,16 @@ describe("scrubbing by name", () => {
   it.each([
     "author", "keyword", "sort_key", "next_page_token", "monkey", "netra.span.type",
     "primary_key", "answer_key", "db.row_key", "token_type", "code", "sig", "pass", "monkeys",
-    "secretary", "sort_key1", "tokenizer", "authority", "keyboard2",
+    "secretary", "sort_key1", "tokenizer", "authority", "userauthor", "authuser", "cookieconsent", "keyboard2",
   ])("keeps the value of %s", (name) => expect(record(name, "abc")).toEqual(everywhere("abc")));
+});
+
+// The upgrade note promises this: only a secret word at the start or in the middle of a longer word stopped counting.
+it.each([
+  "password", "passwd", "pwd", "secret", "key", "api_key", "auth", "authorization", "bearer", "credential", "private_key",
+  "access_token", "refresh_token", "session_token", "x-api-key", "x-auth-token", "cookie", "set-cookie",
+])("a name that ends in %s is hidden, joined to another word or not, as before this release", (word) => {
+  for (const name of [word, `my${word}`, `my_${word}`, `my.${word}2`]) expect(classifyName(name), name).toBe("secret");
 });
 
 it.each([

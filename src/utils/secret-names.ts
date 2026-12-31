@@ -90,8 +90,9 @@ export function isSecretName(name: string): boolean {
 
 // The rest of this section is for scrubbing: names of attributes and of keys inside JSON.
 
-/** Secret as a whole part, on top of the parts above. Lists often have plural names. */
-const SCRUBBED_PARTS = new Set(["auth", "oauth", "authorization", "bearer", "cookie", "cookies"]);
+/** Secret at the end of a part, on top of the parts above: `auth`, `oauth` and `basicauth`, but not `author`. */
+const SCRUBBED_SUFFIXES = ["auth", "authorization", "bearer", "cookie", "cookies", "pwd"];
+/** Lists often have plural names. */
 const SCRUBBED_PLURAL_SUFFIXES = ["keys", "passwords"];
 /** Secret anywhere in a part, for names without separators, such as `passwordhash`. Not `secretary` or `secretion`. */
 const SCRUBBED_STEMS =
@@ -114,7 +115,8 @@ const TOKEN_TIMING_WORDS = / time (?:to first|to first output|per output) token 
 const OPENINFERENCE_TOKEN_COUNT = /^llm\.token_count\./;
 
 function isScrubbedPart(part: string): boolean {
-  if (SCRUBBED_PARTS.has(part) || isSecretPart(part) || SCRUBBED_STEMS.test(part)) return true;
+  if (isSecretPart(part) || SCRUBBED_STEMS.test(part)) return true;
+  if (SCRUBBED_SUFFIXES.some((suffix) => part.endsWith(suffix))) return true;
   return SCRUBBED_PLURAL_SUFFIXES.some((suffix) => part.endsWith(suffix)) && !ORDINARY_WORDS.has(part.slice(0, -1));
 }
 
