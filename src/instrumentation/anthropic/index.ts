@@ -2,7 +2,7 @@ import { createRequire } from "module";
 import { trace, Tracer, TracerProvider } from "@opentelemetry/api";
 import shimmer from "shimmer";
 import { NetraLogger } from "../../netraLogger";
-import { SPAN_NAMES, InstrumentorOptions } from "./types";
+import { ANTHROPIC_INSTRUMENTATION_NAME, InstrumentorOptions } from "./types";
 import { __version__ } from "./version";
 import {
   batchesWrapper,
@@ -13,7 +13,6 @@ import {
   chatWrapper,
 } from "./wrappers";
 
-const INSTRUMENTATION_NAME = "netra.instrumentation.anthropic";
 const INSTRUMENTS = ["anthropic >= 0.71.2"];
 
 let isInstrumented = false;
@@ -76,11 +75,11 @@ export class NetraAnthropicInstrumentor {
       this.tracerProvider = options.tracerProvider;
       if (this.tracerProvider) {
         this.tracer = this.tracerProvider.getTracer(
-          INSTRUMENTATION_NAME,
+          ANTHROPIC_INSTRUMENTATION_NAME,
           __version__,
         );
       } else {
-        this.tracer = trace.getTracer(INSTRUMENTATION_NAME, __version__);
+        this.tracer = trace.getTracer(ANTHROPIC_INSTRUMENTATION_NAME, __version__);
       }
     } catch (error) {
       NetraLogger.error(`Failed to initialize tracer: ${error}`);

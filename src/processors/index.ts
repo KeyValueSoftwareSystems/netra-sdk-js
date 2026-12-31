@@ -5,6 +5,7 @@
  * attribute management, session tracking, and sensitive data scrubbing.
  */
 
+export { AnthropicSdkUsageProcessor } from "./anthropic-sdk-usage-processor";
 export { InstrumentationSpanProcessor } from "./instrumentation-span-processor";
 export { LlmTraceIdentifierSpanProcessor } from "./llm-trace-identifier-span-processor";
 export { withBlockedSpansLocal } from "./localfiltering-span-processor";
