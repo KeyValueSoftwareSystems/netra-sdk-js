@@ -20,7 +20,8 @@ async function initWithEnv(env: Record<string, string>): Promise<{ lines: string
   return { lines, notice: MISSING_ENDPOINT_NOTICE };
 }
 
-describe("missing endpoint notice", () => {
+// Each test imports the whole SDK again, which can take over 5 s while other test files run.
+describe("missing endpoint notice", { timeout: 30_000 }, () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
