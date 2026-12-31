@@ -48,21 +48,20 @@ describe("createLimit", () => {
     expect(limit.activeCount).toBe(0);
   });
 
-  it("keeps an AsyncLocalStorage value set by one task from the next task and the caller", async () => {
+  it("keeps an AsyncLocalStorage value set by one task from the next task and the code that starts them", async () => {
     const storage = new AsyncLocalStorage<number>();
     const limit = createLimit(2);
-    const seen = await Promise.all(
-      [1, 2, 3].map((n) =>
-        limit(async () => {
-          const before = storage.getStore();
-          storage.enterWith(n);
-          await tick();
-          return [before, storage.getStore()];
-        }),
-      ),
+    const tasks = [1, 2, 3].map((n) =>
+      limit(async () => {
+        const before = storage.getStore();
+        storage.enterWith(n);
+        await tick();
+        return [before, storage.getStore()];
+      }),
     );
-    expect(seen).toEqual([[undefined, 1], [undefined, 2], [undefined, 3]]);
+    // Before the await: on Node 20, awaiting a promise takes over the value of the task that settled it.
     expect(storage.getStore()).toBeUndefined();
+    expect(await Promise.all(tasks)).toEqual([[undefined, 1], [undefined, 2], [undefined, 3]]);
   });
 
   it("rejects invalid concurrency", () => {
