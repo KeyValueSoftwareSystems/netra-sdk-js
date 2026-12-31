@@ -184,4 +184,124 @@ describe("Anthropic instrumentation", () => {
       expect(tracing.spans("anthropic.stream")).toHaveLength(1);
     });
   });
+
+  // Anthropic's `input_tokens` leaves cached tokens out; `gen_ai.usage.prompt_tokens` includes them.
+  describe("prompt caching usage", () => {
+    const CACHED_USAGE = {
+      input_tokens: 100,
+      cache_read_input_tokens: 30,
+      cache_creation_input_tokens: 7,
+      output_tokens: 20,
+    };
+
+    function serve(usage: object, deltaUsage: object = { output_tokens: 20 }): void {
+      const events = EVENTS.map(({ event, data }) => {
+        if (event === "message_start") {
+          return { event, data: { ...data, message: { ...MESSAGE, content: [], stop_reason: null, usage } } };
+        }
+        return event === "message_delta" ? { event, data: { ...data, usage: deltaUsage } } : { event, data };
+      });
+      server.handle((_req, res, body) =>
+        body.stream ? sendSSE(res, events) : sendJSON(res, 200, { ...MESSAGE, usage }),
+      );
+    }
+
+    function recordedUsage(spanName: string): Record<string, unknown> {
+      const [span] = tracing.spans(spanName);
+      return Object.fromEntries(
+        Object.entries(span.attributes).filter(([key]) => key.includes(".usage.")),
+      );
+    }
+
+    const CALLS: Array<[string, string, () => Promise<unknown>]> = [
+      ["messages.create", "anthropic.chat", async () => client.messages.create(PARAMS)],
+      [
+        "messages.create({ stream: true })",
+        "anthropic.chat",
+        async () => collect(await client.messages.create({ ...PARAMS, stream: true })),
+      ],
+      ["messages.stream, iterated", "anthropic.stream", () => collect(client.messages.stream(PARAMS))],
+      [
+        "messages.stream().finalMessage()",
+        "anthropic.stream",
+        () => client.messages.stream(PARAMS).finalMessage(),
+      ],
+      ["beta.messages.create", "anthropic.beta", async () => client.beta.messages.create(PARAMS)],
+      [
+        "beta.messages.create({ stream: true })",
+        "anthropic.beta",
+        async () => collect(await client.beta.messages.create({ ...PARAMS, stream: true })),
+      ],
+      [
+        "beta.messages.stream().finalMessage()",
+        "anthropic.beta.stream",
+        () => client.beta.messages.stream(PARAMS).finalMessage(),
+      ],
+    ];
+
+    it.each(CALLS)("%s records prompt tokens with the cached ones", async (_name, spanName, call) => {
+      serve(CACHED_USAGE);
+      await call();
+
+      expect(recordedUsage(spanName)).toEqual({
+        "gen_ai.usage.prompt_tokens": 137,
+        "gen_ai.usage.completion_tokens": 20,
+        "gen_ai.usage.cache_read_input_tokens": 30,
+        "gen_ai.usage.cache_creation_input_tokens": 7,
+      });
+    });
+
+    it("counts cached tokens once when message_delta repeats them", async () => {
+      serve({ ...CACHED_USAGE, output_tokens: 1 }, CACHED_USAGE);
+      await collect(await client.messages.create({ ...PARAMS, stream: true }));
+
+      expect(recordedUsage("anthropic.chat")).toMatchObject({
+        "gen_ai.usage.prompt_tokens": 137,
+        "gen_ai.usage.completion_tokens": 20,
+      });
+    });
+
+    it("keeps the message_start counts when message_delta reports them as null", async () => {
+      serve(CACHED_USAGE, {
+        input_tokens: null,
+        cache_read_input_tokens: null,
+        cache_creation_input_tokens: null,
+        output_tokens: 20,
+      });
+      await collect(await client.messages.create({ ...PARAMS, stream: true }));
+
+      expect(recordedUsage("anthropic.chat")).toEqual({
+        "gen_ai.usage.prompt_tokens": 137,
+        "gen_ai.usage.completion_tokens": 20,
+        "gen_ai.usage.cache_read_input_tokens": 30,
+        "gen_ai.usage.cache_creation_input_tokens": 7,
+      });
+    });
+
+    it("leaves the usage the app reads unchanged", async () => {
+      serve(CACHED_USAGE);
+
+      expect((await client.messages.create(PARAMS)).usage).toEqual(CACHED_USAGE);
+      expect((await client.messages.stream(PARAMS).finalMessage()).usage).toEqual(CACHED_USAGE);
+    });
+
+    it.each([
+      ["missing", {}, {}],
+      ["null", { cache_read_input_tokens: null, cache_creation_input_tokens: null }, {}],
+      [
+        "zero",
+        { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        { "gen_ai.usage.cache_read_input_tokens": 0, "gen_ai.usage.cache_creation_input_tokens": 0 },
+      ],
+    ])("records input_tokens as is when the cache fields are %s", async (_name, cache, recordedCache) => {
+      serve({ input_tokens: 100, output_tokens: 20, ...cache });
+      await client.messages.create(PARAMS);
+
+      expect(recordedUsage("anthropic.chat")).toEqual({
+        "gen_ai.usage.prompt_tokens": 100,
+        "gen_ai.usage.completion_tokens": 20,
+        ...recordedCache,
+      });
+    });
+  });
 });

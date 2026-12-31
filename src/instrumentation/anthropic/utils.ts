@@ -1,6 +1,7 @@
 import { Span, SpanStatusCode } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
 import {
+  isDict,
   setRequestAttributes as setBaseRequestAttributes,
   setResponseAttributes as setBaseResponseAttributes,
 } from "../utils";
@@ -97,9 +98,13 @@ export function processStreamChunk(
         }
         const usageData = chunk.usage ?? chunk.delta?.usage;
         if (usageData) {
+          // A null counter means "not reported here", so message_start's stays.
+          const reported = Object.entries(usageData).filter(
+            ([, count]) => count !== null,
+          );
           completeResponse.usage = {
             ...(completeResponse.usage ?? {}),
-            ...usageData,
+            ...Object.fromEntries(reported),
           };
         }
         break;
@@ -179,6 +184,22 @@ export function setRequestAttributes(
   }
 }
 
+/**
+ * Anthropic's `input_tokens` leaves out cached tokens, while
+ * `gen_ai.usage.prompt_tokens` includes them: the backend subtracts the cache
+ * counts from it. Returns a copy of `usage` with them added to `input_tokens`.
+ */
+function includeCachedInputTokens(usage: unknown): unknown {
+  if (!isDict(usage) || typeof usage.input_tokens !== "number") return usage;
+  return {
+    ...usage,
+    input_tokens:
+      usage.input_tokens +
+      (Number(usage.cache_read_input_tokens) || 0) +
+      (Number(usage.cache_creation_input_tokens) || 0),
+  };
+}
+
 export function setResponseAttributes(
   span: Span,
   response: Record<string, unknown>,
@@ -191,7 +212,10 @@ export function setResponseAttributes(
     if (response?.type === "message_batch") {
       span.setAttribute("status", response?.processing_status as string);
     }
-    setBaseResponseAttributes(span, response);
+    setBaseResponseAttributes(span, {
+      ...response,
+      usage: includeCachedInputTokens(response?.usage),
+    });
   } catch (e) {
     NetraLogger.error(
       "netra.instrumentation.anthropic: setResponseAttributes error",
