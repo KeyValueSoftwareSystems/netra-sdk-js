@@ -285,6 +285,23 @@ const shortLived = await Netra.models.getModelPricing({
 
 > **Note**: Cached pricing may be stale for up to the TTL after dashboard edits. Use `useCache: false` when you need the latest values immediately. `Netra.shutdown()` clears in-memory caches.
 
+## 🎭 Simulations
+
+`Netra.simulation.runSimulation()` plays the scenarios of a dataset against your agent. A conversation that has not stopped after `maxTurns` turns (default: 50) fails:
+
+```typescript
+const result = await Netra.simulation.runSimulation({
+  name: "Refund flow",
+  datasetId: "dataset-id",
+  task: new MyAgentTask(), // extends BaseTask
+  maxTurns: 100,
+});
+```
+
+A lower turn limit set in the scenario still applies.
+
+Attachments are downloaded only over `https` and from public addresses. To allow a host that uses `http` or a private address, list it in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+
 ## 🔧 Environment Variables
 
 You can configure the SDK using environment variables:
@@ -296,6 +313,8 @@ You can configure the SDK using environment variables:
 | `NETRA_APP_NAME` | Name of your application |
 | `NETRA_ENV` | Environment (e.g., prod, dev) |
 | `NETRA_TRACE_CONTENT` | Capture prompt/completion content (default: true) |
+| `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` | Comma-separated hosts from which simulation attachments may be downloaded over `http` or from a private address. Each entry is a hostname or IP address, without scheme or port. Subdomains are included (default: empty) |
+| `NETRA_SIMULATION_MAX_FILE_BYTES` | Largest simulation attachment, in bytes (default: 52428800, which is 50 MiB) |
 
 ## 🤝 License
 

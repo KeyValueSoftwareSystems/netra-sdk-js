@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Simulated conversations stop after 50 turns.** Before, there was no limit. A scenario that needs more must pass `maxTurns` to `Netra.simulation.runSimulation()`.
+- **Attachments on a private address or plain `http` are refused.** List the host in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+
+### Added
+
+- **`maxTurns` for Simulations**: `Netra.simulation.runSimulation({ maxTurns })` sets the most turns one conversation may take (default: 50). A conversation that passes it fails, and the `after` hooks still run. A value that is not a positive whole number logs an error and returns `null` before a run is created.
+- **Attachment Settings**: `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` lists the hosts from which attachments may be downloaded over `http` or from a private address. `NETRA_SIMULATION_MAX_FILE_BYTES` sets the largest attachment (default: 50 MiB).
+
 ### Removed
 
 - **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
@@ -26,6 +36,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
 - **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
 - **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
+- **API Time Limit Covers the Whole Call**: The time limit of an API call now includes reading the response and following redirects, so a response that never ends no longer hangs the app. A failed call leaves no timer that keeps the process alive.
+- **API Reads Are Retried**: `GET` requests are tried up to 3 times, within the time limit, after network errors and the statuses 429, 502, 503 and 504. `POST` requests are still sent once.
+- **Evaluators Respect `maxConcurrency`**: `evaluation.runTestSuite` evaluates at most `maxConcurrency` items at once. Evaluators have their own limit next to the tasks, so up to twice `maxConcurrency` operations run. Before, evaluators had no limit.
+- **Session Statistics Stop Paging**: `dashboard.iterSessionStats` stops with a warning when a page reports more results without a new cursor. Before, it requested the same page forever.
+- **Prompt Cache**: Prompt names and labels that contain `:` no longer share a cache entry, and concurrent requests for a prompt that is not cached yet share one API call.
+- **Invalid Endpoint**: With an endpoint that is not a URL, API calls return their normal failure value instead of throwing.
+
+### Security
+
+- **API Key Stays on the Netra Host**: API calls follow a redirect only on the same origin, or from `http` to `https` on the same host, and at most 3 times. Before, simulation calls sent `x-api-key` to any host a redirect named.
+- **Simulation Attachments Are Checked**: Attachments are downloaded only from public addresses over `https`, unless the host is allowed. The address is checked again when connecting and for each redirect. URLs with credentials are refused.
+- **Response Size Limit**: API responses over 50 MiB are refused.
 
 ## [1.14.0] - 2026-12-02
 
