@@ -329,6 +329,8 @@ function createCallbackHandlerClass(
         NetraLogger.debug(`NetraLanggraph handleToolStart: runId=${runId} parentRunId=${effectiveParentRunId} tool=${toolName}`);
       }
       this.addNodeAttributes(runId, {
+        // LangChain passes the tool's name as runName. Never taken from the input, which is user content.
+        toolName: runName || "custom",
         input: parsedInput,
         metadata,
         tags,
@@ -345,7 +347,7 @@ function createCallbackHandlerClass(
       const attributes = this.nodeAttributes.get(runId);
       if (!attributes) return;
 
-      const toolName = attributes?.input?.name ?? "custom";
+      const { toolName } = attributes;
       const { input, metadata } = attributes;
 
       const effectiveParentRunId =
@@ -371,7 +373,7 @@ function createCallbackHandlerClass(
       const attributes = this.nodeAttributes.get(runId);
       if (!attributes) return;
 
-      const toolName = attributes?.input?.name ?? "custom";
+      const { toolName } = attributes;
       const effectiveParentRunId =
         parentRunId ??
         attributes.parentRunId ??

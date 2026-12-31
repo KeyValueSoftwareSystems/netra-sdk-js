@@ -483,25 +483,14 @@ function redactSecrets(
   }
 }
 
-function toolSummary(tool: unknown): Record<string, unknown> {
-  if (!tool || typeof tool !== "object") return {};
-  const t = tool as Record<string, any>;
-  const name =
-    t.name ?? t.function?.name ?? t.server_label ?? t.connector_id ?? undefined;
-  const summary: Record<string, unknown> = {};
-  if (t.type !== undefined) summary.type = t.type;
-  if (name !== undefined) summary.name = name;
-  return summary;
+/** Returns a copy of a tool definition, or part of one, with its credentials replaced with "[REDACTED]". */
+export function redactToolSecrets(definition: unknown): unknown {
+  return redactSecrets(definition);
 }
 
-/**
- * Returns a copy of a tool list that is safe to record: credentials are always
- * replaced with "[REDACTED]", and with traceContent disabled only each tool's
- * type and name are kept.
- */
+/** Returns a copy of a tool list that is safe to record, whether or not content tracing is on. */
 export function sanitizeToolsForTrace(tools: unknown[]): unknown[] {
-  if (!isTraceContentEnabled()) return tools.map(toolSummary);
-  return tools.map((t) => redactSecrets(t));
+  return tools.map(redactToolSecrets);
 }
 
 // Request Attributes
@@ -525,7 +514,7 @@ export function setRequestAttributes(
   // Standard model parameters
   setModelParams(span, kwargs);
 
-  // Tool definitions — credentials always redacted; names only without content (JS-SEC-005)
+  // Tool definitions — recorded with content tracing off too; credentials always redacted (JS-SEC-005)
   if (Array.isArray(kwargs.tools)) {
     span.setAttribute("tools", safeStringify(sanitizeToolsForTrace(kwargs.tools)));
   }

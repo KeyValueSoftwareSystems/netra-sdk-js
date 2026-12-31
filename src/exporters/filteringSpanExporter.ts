@@ -1,7 +1,8 @@
 import { ExportResultCode } from "@opentelemetry/core";
-import { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
+import { ReadableSpan, SpanExporter, TimedEvent } from "@opentelemetry/sdk-trace-base";
 import type { Attributes, SpanContext } from "@opentelemetry/api";
-import { gateContentAttributes } from "../processors/span-io-processor";
+import { NetraLogger } from "../netraLogger";
+import { gateContentAttributes, gateContentEvents } from "../processors/span-io-processor";
 import {
   compilePatterns,
   matchesAnyPattern,
@@ -17,7 +18,7 @@ import {
 } from "./utils";
 
 /**
- * Wrapper that overrides parentSpanContext and/or attributes without mutating
+ * Wrapper that overrides parentSpanContext, attributes and/or events without mutating
  * the original span. Delegates all other ReadableSpan properties to the original.
  *
  * NOTE: This class manually delegates every property of the ReadableSpan
@@ -29,6 +30,7 @@ class SpanView implements ReadableSpan {
     private readonly delegate: ReadableSpan,
     private readonly newParent: SpanContext | undefined = delegate.parentSpanContext,
     private readonly newAttributes: Attributes = delegate.attributes,
+    private readonly newEvents: TimedEvent[] = delegate.events,
   ) {}
 
   get parentSpanContext(): SpanContext | undefined {
@@ -43,7 +45,7 @@ class SpanView implements ReadableSpan {
   get status() { return this.delegate.status; }
   get attributes() { return this.newAttributes; }
   get links() { return this.delegate.links; }
-  get events() { return this.delegate.events; }
+  get events() { return this.newEvents; }
   get duration() { return this.delegate.duration; }
   get ended() { return this.delegate.ended; }
   get resource() { return this.delegate.resource; }
@@ -55,8 +57,17 @@ class SpanView implements ReadableSpan {
 
 function gateContent(spans: ReadableSpan[]): ReadableSpan[] {
   return spans.map((span) => {
-    const gated = gateContentAttributes(span.attributes);
-    return gated ? new SpanView(span, span.parentSpanContext, gated) : span;
+    try {
+      const attributes = gateContentAttributes(span.attributes);
+      const events = gateContentEvents(span.events);
+      return attributes || events !== span.events
+        ? new SpanView(span, span.parentSpanContext, attributes, events)
+        : span;
+    } catch (e) {
+      // Fail closed for this span only: what could not be checked is not exported.
+      NetraLogger.error(`Content filter failed on span '${span.name}'; exporting it without attributes and events:`, e);
+      return new SpanView(span, span.parentSpanContext, {}, []);
+    }
   });
 }
 
@@ -73,7 +84,7 @@ function gateContent(spans: ReadableSpan[]): ReadableSpan[] {
  *
  * Children of a dropped span are reparented onto the dropped span's parent so
  * subtrees are never silently discarded. Surviving spans pass through
- * `gateContentAttributes` so `traceContent: false` holds at export.
+ * `gateContent` so `traceContent: false` holds at export.
  */
 export class FilteringSpanExporter implements SpanExporter {
   private static readonly MAX_REMEMBERED_ENTRIES = 10_000;

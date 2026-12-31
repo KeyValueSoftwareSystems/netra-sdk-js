@@ -211,12 +211,13 @@ describe("tool definitions (JS-SEC-005)", () => {
     expect(tools).toContain('"parameters"');
   });
 
-  it("keeps only type and name when content tracing is off", () => {
+  // AC-21
+  it("keeps the full definition without credentials when content tracing is off", () => {
     vi.stubEnv("TRACELOOP_TRACE_CONTENT", "false");
     expect(JSON.parse(recordedTools())).toEqual([
-      { type: "mcp", name: "gh" },
-      { type: "mcp", name: "crm" },
-      { type: "function", name: "lookup" },
+      { type: "mcp", server_label: "gh", server_url: "https://mcp.example", headers: "[REDACTED]" },
+      { type: "mcp", server_label: "crm", connector_id: "connector_x", authorization: "[REDACTED]" },
+      { type: "function", function: { name: "lookup", parameters: { type: "object" } } },
     ]);
   });
 

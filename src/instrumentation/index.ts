@@ -37,6 +37,7 @@ import { openAIInstrumentor } from "./openai";
 import { openaiAgentsInstrumentor } from "./openai-agents";
 import { typeORMInstrumentor } from "./typeorm";
 import { typeSafeInstrumentor } from "./typesafe";
+import { fetchUrlHook, incomingUrlHook, outgoingUrlHook } from "./url-hooks";
 import { FilteringSpanExporter, TrialAwareOTLPExporter } from "../exporters";
 import { LocalFilteringSpanProcessor } from "../processors/localfiltering-span-processor";
 import { propagation, TextMapPropagator } from "@opentelemetry/api";
@@ -496,6 +497,7 @@ export function initInstrumentations(
 
   // ---- rest stays same ----
   const tracerProvider = trace.getTracerProvider();
+  if (!config.traceContent) warnAboutOtherExporters(tracerProvider);
 
   // Add custom span processors to the TracerProvider
   // The Traceloop SDK creates a BasicTracerProvider internally
@@ -694,6 +696,8 @@ function initOpenTelemetryInstrumentations(
           const url = `${request.host ?? request.hostname ?? ""}${request.path ?? ""}`;
           return isExcludedUrl(url);
         },
+        startIncomingSpanHook: incomingUrlHook(),
+        startOutgoingSpanHook: outgoingUrlHook(),
       });
       registerInstrumentations({ instrumentations: [_httpInstrumentation] });
       if (config.debugMode) {
@@ -721,6 +725,7 @@ function initOpenTelemetryInstrumentations(
           const url = `${request.origin ?? ""}${request.path ?? ""}`;
           return isExcludedUrl(url);
         },
+        startSpanHook: fetchUrlHook,
       });
       registerInstrumentations({ instrumentations: [_undiciInstrumentation] });
       if (config.debugMode) {
@@ -778,6 +783,32 @@ function initOpenTelemetryInstrumentations(
       NetraLogger.debug("Express instrumentation not available:", e);
     }
   }
+}
+
+let warnedAboutOtherExporters = false;
+
+/**
+ * Netra keeps content out of its own processors and exporter. An exporter the
+ * app added to the same provider earlier reads spans directly, so tell the
+ * developer once that it may still get content.
+ */
+function warnAboutOtherExporters(tracerProvider: ReturnType<typeof trace.getTracerProvider>): void {
+  if (warnedAboutOtherExporters) return;
+  // OpenTelemetry has no public way to list a provider's processors or their exporters.
+  const proxy = tracerProvider as { getDelegate?(): unknown };
+  const provider = (proxy.getDelegate?.() ?? tracerProvider) as {
+    _activeSpanProcessor?: { _spanProcessors?: Array<{ _exporter?: unknown }> };
+  };
+  const processors = provider._activeSpanProcessor?._spanProcessors ?? [];
+  const hasOtherExporter = processors.some(
+    ({ _exporter }) => _exporter !== undefined && !(_exporter instanceof FilteringSpanExporter),
+  );
+  if (!hasOtherExporter) return;
+  warnedAboutOtherExporters = true;
+  NetraLogger.notice(
+    "warn",
+    "traceContent is off, but another OpenTelemetry exporter was added before Netra.init(). That exporter may still receive content, such as SQL and URL query strings. This message is shown once.",
+  );
 }
 
 /**
