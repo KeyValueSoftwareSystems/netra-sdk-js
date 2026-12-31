@@ -1,7 +1,9 @@
 /**
  * Which header and parameter names hold a secret, and how to hide secrets in a
- * URL. The same rule as the Python SDK (`netra/instrumentation/http/headers.py`
- * and `url.py`), so both SDKs record the same URL for the same request.
+ * URL. Ported from the Python SDK (`netra/instrumentation/http/headers.py` and
+ * `url.py`), so both record the same URL for almost every request. One
+ * difference is on purpose: a secret value that starts with `?` or `#` is
+ * redacted here.
  */
 
 const REDACTED_VALUE = "REDACTED";

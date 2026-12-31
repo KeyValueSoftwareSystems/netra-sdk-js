@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Identity crosses services only by opt-in on both sides.** The calling service must list the receiver in `NETRA_PROPAGATE_BAGGAGE_HOSTS`, and the receiving service must set `NETRA_TRUST_INBOUND_BAGGAGE=true`. Until both are set, the session breaks at the second service. Older versions ignore both variables, so set them before upgrading.
 - **A tenant or user set once at startup no longer applies to every request.** Set it in middleware, for each request. There is no automatic fallback, because a process-wide value is what recorded requests under the wrong customer.
-- **In jobs, workers and scripts, wrap each job in `Netra.withSession()`.** Otherwise jobs that run in parallel can pick up each other's identity.
+- **In jobs, workers and scripts, wrap each job in `Netra.withSession()`.** Otherwise jobs that run in parallel can pick up each other's identity. The same goes for requests when HTTP tracing is off: without `netraExpressMiddleware()`, a user set in one request can be recorded on others, so add the middleware or wrap each request in `Netra.withSession()`.
 - **A value set anywhere in a request now applies to the rest of that request**, also when it is set inside an awaited helper or a traced function. Parallel branches of one request share it. Use `withSession` for a branch with its own user.
 - **`traceContent: false` removes more**: SQL, URL query strings, vector database content, `setPrompt` / `setNegativePrompt`, and anything passed to `setInput`, `setOutput`, `setRootInput`, `setRootOutput` or `addConversation`.
 - **Secrets in recorded URLs are replaced with `REDACTED`**, with content on or off.
