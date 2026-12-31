@@ -8,6 +8,23 @@ import { SDK_VERSION } from "./version";
 // The only header the Netra backend's API-key guard reads. Lowercase, for case-insensitive matching.
 const NETRA_API_KEY_HEADER = "x-api-key";
 
+const NETRA_HOST_SUFFIX = "getnetra.ai";
+
+/**
+ * True when `endpoint` is a Netra-hosted URL (`getnetra.ai` or a subdomain).
+ * Decided on the parsed hostname: a substring test on the whole URL would
+ * also match `https://collector.example/getnetra` (JS-SEC-006).
+ */
+export function isNetraHost(endpoint: string | undefined): boolean {
+  if (!endpoint) return false;
+  try {
+    const host = new URL(endpoint.trim()).hostname.toLowerCase();
+    return host === NETRA_HOST_SUFFIX || host.endsWith(`.${NETRA_HOST_SUFFIX}`);
+  } catch {
+    return false;
+  }
+}
+
 export interface NetraConfig {
   appName?: string;
   headers?: string | Record<string, string>;

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Simulated conversations stop after 50 turns.** Before, there was no limit. A scenario that needs more must pass `maxTurns` to `Netra.simulation.runSimulation()`.
+- **Attachments on a private address or plain `http` are refused.** List the host in `NETRA_SIMULATION_ALLOWED_FILE_HOSTS`. The host in `NETRA_OTLP_ENDPOINT` is always allowed.
+- **Time limits now include receiving the data.** Before, they ended when the response started. If large responses or files need longer on your network, raise the limit: `NETRA_EVALUATION_TIMEOUT` for evaluation calls (default: 10 s, and 60 s for `getDataset`), `NETRA_SIMULATION_TIMEOUT` for simulation calls (default: 10 s) and `NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT` for each attachment (default: 30 s). All three are in seconds.
+- **Simulations no longer use your app's axios settings.** Default headers, interceptors, agents and a proxy set on the global `axios` don't apply to simulation calls and attachment downloads. For a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. For a private certificate authority, set `NODE_EXTRA_CA_CERTS`.
+
+### Added
+
+- **`maxTurns` for Simulations**: `Netra.simulation.runSimulation({ maxTurns })` sets the most turns one conversation may take (default: 50). A conversation that passes it fails, and the `after` hooks still run. A value that is not a positive whole number logs an error and returns `null` before a run is created.
+- **Attachment Settings**: `NETRA_SIMULATION_ALLOWED_FILE_HOSTS` lists the hosts from which attachments may be downloaded over `http` or from a private address. `NETRA_SIMULATION_MAX_FILE_BYTES` sets the largest attachment (default: 50 MiB).
+
 ### Removed
 
 - **Breaking: Indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` Attributes**: Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes (and `gen_ai.response.completion.N.*` for tool calls) are no longer exported, including ones written by third-party instrumentations such as Traceloop's: their fields are folded into the lists when the span ends. Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
@@ -26,6 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streamed Tool Calls Recorded**: OpenAI, Groq and Mistral chat streams record one tool-call entry per call in `output`. OpenAI Responses API streams record replies that are tool calls, and the output and usage of incomplete responses (for example, cut at `max_output_tokens`); before, both left `output` empty.
 - **Tool Calls Without Arguments**: A tool call that comes without arguments, as a Gemini call to a tool without parameters can, is recorded with `"arguments": {}`, so it still reads as a tool call and not as the assistant's reply.
 - **Failed Dataset Writes Return `null`**: `evaluation.createDataset` and `evaluation.addDatasetItem` return `null` when the request fails (HTTP error, network error or timeout), when the client is not initialized, or when the response has no `data`. Before, they returned an object with empty fields such as `id: ""`, which looked like a success. HTTP errors and responses without `data` are now logged too.
+- **API Time Limit Covers the Whole Call**: The time limit of an API call now includes reading the response and following redirects, so a response that never ends no longer hangs the app. The same goes for a simulation attachment. A failed call leaves no timer that keeps the process alive.
+- **API Reads Are Retried**: `GET` requests are tried up to 3 times, within the time limit, after network errors and the statuses 429, 502, 503 and 504. `POST` requests are still sent once.
+- **Evaluators Respect `maxConcurrency`**: `evaluation.runTestSuite` evaluates at most `maxConcurrency` items at once. Evaluators have their own limit next to the tasks, so up to twice `maxConcurrency` operations run. Waiting for an item's span does not count. Before, evaluators had no limit.
+- **Session Statistics Stop Paging**: `dashboard.iterSessionStats` stops with a warning when a page reports more results without a new cursor. Before, it requested the same page forever.
+- **Prompt Cache**: Prompt names and labels that contain `:` no longer share a cache entry, and concurrent requests for a prompt that is not cached yet share one API call.
+- **Invalid Endpoint**: With an endpoint that is not a URL, API calls return their normal failure value instead of throwing.
+
+### Security
+
+- **Netra Key No Longer Sent to Traceloop**: If `NETRA_API_KEY` was set but no endpoint was, `Netra.init()` made the Traceloop library, which the SDK uses internally, request prompts from `api.traceloop.com` with your Netra API key in the `Authorization` header. If that request failed, the app got an unhandled rejection. The SDK no longer makes this request, whatever `TRACELOOP_SYNC_ENABLED` is set to. If you ran the SDK with `NETRA_API_KEY` set and without `NETRA_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, create a new Netra API key and delete the old one.
+- **API Key Stays on the Netra Host**: API calls follow a redirect only on the same origin, or from `http` to `https` on the same host, and at most 3 times. Before, API calls sent `x-api-key` to any host a redirect named, including dataset, prompt and simulation calls.
+- **Simulation Attachments Are Checked**: Attachments are downloaded only from public addresses over `https`, unless the host is allowed. The address is checked again when connecting and for each redirect. URLs with credentials are refused. Internal IP addresses are not included in the failure sent to Netra.
+- **App Credentials Stay in the App**: Default headers and interceptors that your app sets on the global `axios` are no longer applied to simulation calls and attachment downloads. Before, an `Authorization` header set there was also sent to the file host.
+- **No Credentials in Logs**: API calls, including simulations, with an endpoint such as `https://user:password@host` fail without printing the password, and debug mode prints the endpoint without it.
+- **Response Size Limit**: API responses over 50 MiB are refused.
 
 ## [1.14.0] - 2026-12-02
 

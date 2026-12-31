@@ -7,9 +7,17 @@ import { NetraLogger } from "../../netraLogger";
 import { HttpResponse, NetraHttpClient } from "../http-client";
 import { EntryStatus, EvaluationScore, RunStatus } from "./models";
 
+const TIMEOUT_ENV_VAR = "NETRA_EVALUATION_TIMEOUT";
+const DEFAULT_TIMEOUT_SECONDS = 10.0;
+/** A whole dataset comes in one response, which takes long on a slow connection. */
+const DEFAULT_DATASET_TIMEOUT_SECONDS = 60.0;
+
 export class EvaluationHttpClient extends NetraHttpClient {
+  private readonly datasetTimeoutSeconds: number;
+
   constructor(config: Config) {
-    super(config, "NETRA_EVALUATION_TIMEOUT", 10.0);
+    super(config, TIMEOUT_ENV_VAR, DEFAULT_TIMEOUT_SECONDS);
+    this.datasetTimeoutSeconds = this.getTimeout(TIMEOUT_ENV_VAR, DEFAULT_DATASET_TIMEOUT_SECONDS);
   }
 
   /**
@@ -23,7 +31,11 @@ export class EvaluationHttpClient extends NetraHttpClient {
       return [];
     }
 
-    const response = await this.get(this.path`/evaluations/dataset/${datasetId}`);
+    const response = await this.get(
+      this.path`/evaluations/dataset/${datasetId}`,
+      undefined,
+      this.datasetTimeoutSeconds,
+    );
     return this.extractData(response, []);
   }
 

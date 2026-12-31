@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const ENDPOINT_ENV_VARS = ["NETRA_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "NETRA_API_KEY", "NETRA_DEBUG"];
 // Nothing is exported in these tests, so this endpoint is never dialled.
 const UNUSED_LOCAL_ENDPOINT = "http://127.0.0.1:9/telemetry";
+// Each test loads the whole SDK again, which takes more than the default 5 s on a busy machine.
+const LOAD_TIMEOUT_MS = 60_000;
 
 /** Run the real initInstrumentations once, in a fresh module graph, with debug mode off. */
 async function initWithEnv(env: Record<string, string>): Promise<{ lines: string[]; notice: string }> {
@@ -34,11 +36,11 @@ describe("missing endpoint notice", () => {
     const { lines, notice } = await initWithEnv({});
 
     expect(lines.filter((line) => line === `[Netra] ${notice}`)).toHaveLength(1);
-  });
+  }, LOAD_TIMEOUT_MS);
 
   it("is not printed when NETRA_OTLP_ENDPOINT is set", async () => {
     const { lines } = await initWithEnv({ NETRA_OTLP_ENDPOINT: UNUSED_LOCAL_ENDPOINT, NETRA_API_KEY: "test-key" });
 
     expect(lines.filter((line) => line.includes("NETRA_OTLP_ENDPOINT is not set"))).toEqual([]);
-  });
+  }, LOAD_TIMEOUT_MS);
 });
