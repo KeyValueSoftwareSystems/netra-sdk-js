@@ -2,7 +2,6 @@ import { Span } from "@opentelemetry/api";
 import type { ChainValues } from "@langchain/core/utils/types";
 import { SpanAttributes } from "../span-attributes";
 import { isTraceContentEnabled, writePromptAttributes } from "../utils";
-import { Config } from "../../config";
 import { safeStringify } from "../../utils/serialization";
 
 /**
@@ -10,7 +9,7 @@ import { safeStringify } from "../../utils/serialization";
  * JS-PERF-005) and stops after twice the attribute limit (JS-PERF-012).
  */
 export function stringifyForSpan(value: unknown): string {
-  return safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 });
+  return safeStringify(value);
 }
 
 export const NetraLanggraphAttributes = {

@@ -1,5 +1,5 @@
 import { jsonrepair } from "jsonrepair";
-import { safeStringify } from "./safe-stringify";
+import { cutText, safeStringify } from "./safe-stringify";
 import { NetraLogger } from "../../netraLogger";
 
 const TRUNCATION_SUFFIX = "...[TRUNCATED]";
@@ -102,9 +102,9 @@ function truncateJsonValue(json: string, budget: number): string {
 
 function truncatePlainString(str: string, maxLen: number): string {
   if (maxLen <= TRUNCATION_SUFFIX.length) {
-    return str.slice(0, maxLen);
+    return cutText(str, maxLen);
   }
-  return str.slice(0, maxLen - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
+  return cutText(str, maxLen - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
 }
 
 function truncateString(value: string, budget: number): string {

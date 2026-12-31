@@ -123,7 +123,6 @@ export function isValidChoiceIndex(index: number): boolean {
 /** The `traceContent` setting of the active Netra config, once one exists. */
 let configuredTraceContent: boolean | undefined;
 
-/** Set by `Config`; `undefined` falls back to the environment. */
 /** Set on the span of a stream the app stopped, aborted or dropped early. Python sends the same. */
 export const CANCELLED_ATTRIBUTE = "netra.entity.cancelled";
 
@@ -133,6 +132,7 @@ export function recordResponseEnd(span: Span, end: ResponseEnd): void {
   if (end === "cancelled") span.setAttribute(CANCELLED_ATTRIBUTE, true);
 }
 
+/** Set by `Config`; `undefined` falls back to the environment. */
 export function setTraceContentEnabled(enabled: boolean | undefined): void {
   configuredTraceContent = enabled;
 }

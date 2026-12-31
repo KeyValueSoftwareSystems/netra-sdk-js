@@ -725,6 +725,24 @@ function toolRunnerWrapper(
               };
             }
 
+            // Both resolve when the run is over. The pending promise keeps the runner from counting as dropped.
+            if ((prop === "runUntilDone" || prop === "done") && typeof target[prop] === "function") {
+              return (...args: unknown[]) =>
+                keepAlive(
+                  target[prop](...args).then(
+                    (message: unknown) => {
+                      endSpanOnce("ok");
+                      return message;
+                    },
+                    (error: unknown) => {
+                      endSpanOnce("error", error instanceof Error ? error : new Error(String(error)));
+                      throw error;
+                    },
+                  ),
+                  receiver,
+                );
+            }
+
             if (prop === "then" || prop === "catch" || prop === "finally") {
               const originalMethod = target[prop];
               if (typeof originalMethod !== "function") return originalMethod;
@@ -734,7 +752,7 @@ function toolRunnerWrapper(
                   onFulfilled?: Function,
                   onRejected?: Function,
                 ) {
-                  return originalMethod.call(
+                  const result = originalMethod.call(
                     target,
                     (v: any) => {
                       endSpanOnce("ok");
@@ -749,6 +767,7 @@ function toolRunnerWrapper(
                       throw e;
                     },
                   );
+                  return keepAlive(result, receiver);
                 };
               }
               if (prop === "catch") {

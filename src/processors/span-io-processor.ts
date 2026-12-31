@@ -5,6 +5,7 @@ import { buildMessages, toolCallEntry } from "../instrumentation/message-builder
 import { isTraceContentEnabled, REDACTED, redactToolSecrets, sanitizeToolsForTrace } from "../instrumentation/utils";
 import { NetraLogger } from "../netraLogger";
 import { isSecretName } from "../utils/secret-names";
+import { cutText } from "../utils/serialization";
 
 // Failsafe for third-party instrumentations (e.g. Traceloop) that still emit indexed
 // gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* keys. Those keys are folded into the
@@ -38,11 +39,7 @@ const maxParseLen = (): number => Config.SPAN_ATTRIBUTE_MAX_SIZE * 2;
 
 /** One prompt/completion field, cut to the attribute size limit (JS-MEM-006). */
 function capField(value: AttributeValue): string {
-  const str = String(value);
-  const max = Config.SPAN_ATTRIBUTE_MAX_SIZE;
-  if (str.length <= max) return str;
-  // A plain slice() would keep the whole original string alive; copy the kept part instead.
-  return Buffer.from(str.slice(0, max), "utf16le").toString("utf16le");
+  return cutText(String(value), Config.SPAN_ATTRIBUTE_MAX_SIZE);
 }
 
 /**

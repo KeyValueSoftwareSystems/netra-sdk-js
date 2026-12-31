@@ -86,6 +86,12 @@ export function runWithEntity<T>(entityType: string, entityName: string, fn: () 
   return entityStorage.run(next, fn);
 }
 
+/** Remembers the current entity scope for work that runs later, such as the body of a generator. */
+export function captureEntityScope(): <T>(fn: () => T) => T {
+  const scope = getEntityContext();
+  return (fn) => entityStorage.run(scope, fn);
+}
+
 // SessionManager
 
 export class SessionManager {
@@ -129,7 +135,7 @@ export class SessionManager {
     try {
       const span = trace.getActiveSpan();
       if (span?.isRecording()) {
-        span.setAttribute(key, typeof value === "string" ? value : safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }));
+        span.setAttribute(key, typeof value === "string" ? value : safeStringify(value));
       } else {
         NetraLogger.warn(`setAttributeOnActiveSpan: no recording span for key '${key}'`);
       }
@@ -147,7 +153,7 @@ export class SessionManager {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.input",
-        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
+        safeStringify(value),
       );
     } catch (e) {
       NetraLogger.error("setInput failed:", e);
@@ -163,7 +169,7 @@ export class SessionManager {
     try {
       SessionManager.setAttributeOnActiveSpan(
         "netra.user.output",
-        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
+        safeStringify(value),
       );
     } catch (e) {
       NetraLogger.error("setOutput failed:", e);
@@ -179,7 +185,7 @@ export class SessionManager {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
         "netra.root.input",
-        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
+        safeStringify(value),
       );
     } catch (e) {
       NetraLogger.error("setRootInput failed:", e);
@@ -195,7 +201,7 @@ export class SessionManager {
     try {
       RootSpanProcessor.setAttributeOnRootSpan(
         "netra.root.output",
-        safeStringify(value, { maxLength: Config.SPAN_ATTRIBUTE_MAX_SIZE * 2 }),
+        safeStringify(value),
       );
     } catch (e) {
       NetraLogger.error("setRootOutput failed:", e);

@@ -11,7 +11,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import Groq from "groq-sdk";
 import OpenAI from "openai";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { captureUnhandledRejections, MockServer, sendSSE, settle, setupTracing, startMockServer } from "../__fixtures__/llm-test-utils";
 import { workflow } from "../decorators";
@@ -65,7 +65,7 @@ const chatChunk = (delta: object, finish_reason: string | null = null) => ({
 
 function serveChat(reply: Reply): void {
   server.handle((_req, res) => {
-    const events: Array<{ data: unknown }> = reply.texts.map((content) => chatChunk({ content }));
+    const events: Array<{ data: unknown }> = reply.texts.map((content) => chatChunk({ role: "assistant", content }));
     if (reply.finished) events.push(chatChunk({}, "stop"));
     if (reply.finished && reply.then === undefined) events.push({ data: "[DONE]" });
     sendSSE(res, events, { end: false });
@@ -493,4 +493,70 @@ it("a LangGraph stream that is piped is read to the end", async () => {
   await stream.pipeThrough(new TransformStream()).pipeTo(new WritableStream({ write: (chunk) => void seen.push(chunk) }));
   expect(seen).toEqual([{ first: { text: "Hel" } }, { second: { text: "lo" } }]);
   expect(tracing.spans("Langgraph.workflow").map((s) => s.status.code)).toEqual([SpanStatusCode.OK]);
+});
+
+describe("work the app awaits through a method, with garbage collection during the call", () => {
+  let collecting: ReturnType<typeof setInterval>;
+  beforeEach(() => void (collecting = setInterval(gc, 3)));
+  afterEach(() => clearInterval(collecting));
+  const ends = (name: string) => tracing.spans(name).map((s) => [s.status.code, s.attributes["netra.entity.cancelled"]]);
+
+  /** Two tool calls, then the answer. */
+  function serveToolRun(): () => number {
+    let requests = 0;
+    server.handle((_req, res) => {
+      const last = ++requests === 3;
+      const content = last ? [{ type: "text", text: "done" }] : [{ type: "tool_use", id: `t${requests}`, name: "w", input: {} }];
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "m", type: "message", role: "assistant", model: "m", content, stop_reason: last ? "end_turn" : "tool_use", usage: { input_tokens: 1, output_tokens: 1 } }));
+      }, 40);
+    });
+    return () => requests;
+  }
+  const createRunner = () =>
+    anthropic.beta.messages.toolRunner({
+      model: "m", max_tokens: 9, messages,
+      tools: [{ name: "w", description: "", input_schema: { type: "object" }, run: async () => "ok", parse: (x: unknown) => x } as never],
+    });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["runUntilDone()", () => createRunner().runUntilDone()],
+    ["await", async () => await createRunner()],
+  ])("an Anthropic tool runner read with %s is OK and covers every request", async (_label, run) => {
+    const requests = serveToolRun();
+    let endedAfter = 0;
+    const waiting = setInterval(() => (endedAfter ||= tracing.spans("anthropic.beta.tool.runner").length && requests()), 1);
+    await run();
+    await settle(20);
+    clearInterval(waiting);
+    expect(ends("anthropic.beta.tool.runner")).toEqual([[SpanStatusCode.OK, undefined]]);
+    expect(endedAfter).toBe(3);
+  });
+
+  it("a failed tool run is an ERROR", async () => {
+    server.handle((_req, res) => res.writeHead(400).end("{}"));
+    await expect(createRunner().runUntilDone()).rejects.toThrow();
+    expect(ends("anthropic.beta.tool.runner")).toEqual([[SpanStatusCode.ERROR, undefined]]);
+  });
+
+  it.each<[string, () => { read(): Promise<unknown>; child: string }]>([
+    ["Anthropic's messages.stream()", () => {
+      serveAnthropic({ texts: TEXTS, finished: true });
+      const helper = () => anthropic.messages.stream({ model: "m", max_tokens: 9, messages });
+      return { read: () => workflow(helper)().finalMessage(), child: "anthropic.stream" };
+    }],
+    ["OpenAI's chat.completions.stream()", () => {
+      serveChat({ texts: TEXTS, finished: true });
+      const helper = () => openai.chat.completions.stream({ model: "m", messages });
+      return { read: () => workflow(helper)().finalContent(), child: "openai.chat" };
+    }],
+  ])("a decorated function that returns %s ends after its LLM call and is not cancelled", async (_label, start) => {
+    const { read, child } = start();
+    await read();
+    await settle(20);
+    expect(ends("helper")).toEqual([[SpanStatusCode.UNSET, undefined]]);
+    const names = tracing.spans().map((s) => s.name).filter((name) => name === "helper" || name === child);
+    expect(names).toEqual([child, "helper"]);
+  });
 });

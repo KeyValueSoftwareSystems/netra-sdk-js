@@ -3,6 +3,8 @@
  * SEC-021, SEC-023, SEC-024, MEM-007, MEM-009, PERF-005, PERF-011, PERF-012,
  * PERF-015.
  */
+import * as v8 from "node:v8";
+import * as vm from "node:vm";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import {
@@ -18,7 +20,7 @@ import { sanitizeForLog } from "./exporters/trialAwareOtlpExporter";
 import { isValidChoiceIndex, MAX_STREAM_CHOICES, setRequestAttributes } from "./instrumentation/utils";
 import { ScrubbingSpanProcessor } from "./processors/scrubbing-span-processor";
 import { classifyName } from "./utils/secret-names";
-import { safeStringify } from "./utils/serialization";
+import { safeStringify, serializeAttribute } from "./utils/serialization";
 import { Prompts } from "./api/prompts";
 import { Dashboard } from "./api/dashboard";
 
@@ -76,6 +78,44 @@ describe("safeStringify (MEM-007, PERF-012)", () => {
       expect(out.length).toBeLessThanOrEqual(maxLength);
       expect(() => JSON.parse(out)).not.toThrow();
     }
+  });
+
+  it("writes a repeated value again, and marks only a real cycle", () => {
+    const message = { role: "assistant", content: "REPLY" };
+    const state: Record<string, unknown> = { history: [message], last: message };
+    expect(safeStringify(state)).toBe(JSON.stringify(state));
+    state.self = state;
+    expect(JSON.parse(safeStringify(state))).toEqual({ history: [message], last: message, self: "[Circular]" });
+  });
+
+  it("stays small and fast for objects that hold each other many times, without a limit of the caller", () => {
+    let shared: unknown = { text: "x" };
+    for (let i = 0; i < 60; i++) shared = { left: shared, right: shared, list: [shared] };
+    const start = process.cpuUsage();
+    const out = safeStringify(shared);
+    expect((process.cpuUsage(start).user) / 1000).toBeLessThan(500);
+    expect(out.length).toBeLessThanOrEqual(60_000);
+    expect(() => JSON.parse(out)).not.toThrow();
+  });
+
+  it("fills most of the limit with many small objects", () => {
+    const out = safeStringify(Array.from({ length: 1_000 }, (_, i) => ({ i })), { maxLength: 12_000 });
+    expect(JSON.parse(out)).toHaveLength(1_000);
+  });
+
+  it("a cut string does not keep the original in memory", () => {
+    v8.setFlagsFromString("--expose-gc");
+    const gc = vm.runInNewContext("gc") as () => void;
+    const held = (cut: (text: string) => unknown) => {
+      gc();
+      const before = process.memoryUsage().heapUsed;
+      const kept = Array.from({ length: 20 }, (_, i) => cut(`${i}${"x".repeat(100)}`.repeat(20_000)));
+      gc();
+      const used = process.memoryUsage().heapUsed - before;
+      return kept.length && used / 1024 / 1024;
+    };
+    expect(held((text) => safeStringify(text, { maxLength: 1_000 }))).toBeLessThan(5);
+    expect(held((text) => serializeAttribute(text, 1_000))).toBeLessThan(5);
   });
 
   it("serializes like JSON.stringify", () => {

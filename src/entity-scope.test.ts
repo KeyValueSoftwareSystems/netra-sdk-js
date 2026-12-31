@@ -75,6 +75,35 @@ describe("entity scopes", () => {
     expect(spans(/^inner$/)[0].attributes["netra.workflow.name"]).toBe("outer");
   });
 
+  it("spans created while a decorated generator is read keep its names, also in a nested one and for an async function", async () => {
+    const tracer = provider.getTracer("llm");
+    const inner = agent(named("inner-agent", async function* () {
+      await sleep(1);
+      tracer.startSpan("llm-inner").end();
+      yield "inner";
+    }));
+    async function* body() {
+      tracer.startSpan("llm-outer").end();
+      yield* inner();
+      tracer.startSpan("llm-after").end();
+    }
+    for (const outer of [workflow(named("chat", body)), workflow(named("chat", async () => body()))]) {
+      exporter.reset();
+      const items: string[] = [];
+      for await (const item of await outer()) items.push(item);
+      expect(items).toEqual(["inner"]);
+      const names = (name: string) => {
+        const { attributes } = spans(new RegExp(`^${name}$`))[0];
+        return [attributes["netra.workflow.name"], attributes["netra.agent.name"]];
+      };
+      expect(names("llm-outer")).toEqual(["chat", undefined]);
+      expect(names("llm-inner")).toEqual(["chat", "inner-agent"]);
+      expect(names("inner-agent")).toEqual(["chat", "inner-agent"]);
+      expect(names("llm-after")).toEqual(["chat", undefined]);
+      expect(SessionManager.getCurrentEntityAttributes()).toEqual({});
+    }
+  });
+
   it("SEC-018: a failing call does not leave its name behind for the next one", async () => {
     const boom = workflow(named("failing", async () => { throw new Error("x"); }));
     await expect(boom()).rejects.toThrow("x");

@@ -1,11 +1,13 @@
 /// <reference lib="es2021.weakref" />
+import { errorMonitor, EventEmitter } from "node:events";
 import { NetraLogger } from "../netraLogger";
 
 /**
  * How a response ended. `cancelled`: the app stopped reading a stream, aborted
- * it or dropped it before the reply was complete.
+ * it or dropped it before the reply was complete. `unknown`: the app read it in
+ * a way Netra can't see, so nothing is claimed.
  */
-export type ResponseEnd = "ok" | "error" | "cancelled";
+export type ResponseEnd = "ok" | "error" | "cancelled" | "unknown";
 
 export interface ResponseCallbacks<TChunk = unknown> {
   withContext<T>(fn: () => T): T;
@@ -112,8 +114,6 @@ export function isMappableAPIPromise(value: unknown): value is MappableAPIPromis
   );
 }
 
-const ITERATOR_METHODS = new Set(["next", "return", "throw"]);
-
 /**
  * Runs the held callback once its object is garbage-collected. A stream the app
  * dropped without reading to the end or cancelling can't be read any more, so
@@ -133,14 +133,106 @@ export function onceDropped(object: object, onDropped: () => void): void {
   dropped.register(object, onDropped);
 }
 
-const NETRA_STREAM_OWNER = Symbol("netra.streamOwner");
+const owners = new WeakMap<object, object>();
 
-/** Make `holder` keep `target` reachable (a hidden, non-enumerable reference). */
-export function keepAlive(holder: object, target: object): void {
-  try {
-    Object.defineProperty(holder, NETRA_STREAM_OWNER, { value: target });
-  } catch {
-    // A frozen or non-extensible holder: nothing more can be done.
+/**
+ * Makes `owner` live as long as `holder`, without changing `holder`, and returns
+ * `holder`. A pending promise lives as long as the work that will settle it.
+ */
+export function keepAlive<T extends object>(holder: T, owner: object): T {
+  owners.set(holder, owner);
+  return holder;
+}
+
+/** Methods of streams and stream helpers whose promise settles once everything was read. */
+const READS_EVERYTHING = new Set([
+  "done", "finalMessage", "finalText", "finalContent", "finalChatCompletion", "runUntilDone", "toArray", "forEach", "reduce",
+]);
+
+interface StreamEnding {
+  /** The stream ended by itself. The streams of the OpenAI SDK also do that when they are aborted. */
+  ended(): void;
+  /** The app stopped before the end of the stream. */
+  stopped(): void;
+  failed(error: unknown): void;
+  /** The app read the stream in a way Netra can't see, and no event told how it ended. */
+  unknown(): void;
+  finalize(status: ResponseEnd): void;
+}
+
+/**
+ * One stream, one finalize, however it is consumed. In its own function: these
+ * closures are held until the stream is garbage-collected, so they must not
+ * reach it.
+ */
+function createStreamEnding(callbacks: ResponseCallbacks, streamSignal?: AbortSignal): StreamEnding {
+  let settled = false;
+  const finalize = (status: ResponseEnd) => {
+    if (settled) return;
+    settled = true;
+    try {
+      callbacks.finalize(status);
+    } catch (e) {
+      NetraLogger.error("netra: finalize callback error", e);
+    }
+  };
+  const stopped = () => finalize(callbacks.isComplete?.() ? "ok" : "cancelled");
+  return {
+    finalize,
+    stopped,
+    unknown: () => finalize("unknown"),
+    ended() {
+      if (callbacks.signal?.aborted || streamSignal?.aborted) stopped();
+      else finalize("ok");
+    },
+    failed(error) {
+      if (callbacks.signal?.aborted || isAbortError(error)) return stopped();
+      // Reading on after an error must not record it on an ended span.
+      if (!settled) {
+        try {
+          callbacks.onError(error);
+        } catch {
+          NetraLogger.error("netra: onError callback error", error);
+        }
+      }
+      finalize("error");
+    },
+  };
+}
+
+/**
+ * Ends the span with the events of the stream, for an app that reads it with
+ * `pipe()`, listeners or a helper method. None of these listeners starts the
+ * stream or counts as handling its errors.
+ */
+function observeEvents(source: object, ending: StreamEnding, isIterated: () => boolean): void {
+  const stream = source as Partial<EventEmitter> & {
+    readableEnded?: unknown; destroyed?: unknown; ended?: unknown; errored?: unknown; aborted?: unknown;
+  };
+  if (typeof stream.on !== "function") return;
+
+  if (typeof stream.readableEnded === "boolean") {
+    const onClose = () => (stream.readableEnded ? ending.ended() : ending.stopped());
+    if (stream.destroyed) return onClose();
+    stream.on(errorMonitor, ending.failed);
+    stream.on("end", ending.ended);
+    stream.on("close", onClose);
+    return;
+  }
+
+  // The stream helpers of the OpenAI and Anthropic SDKs, which read by themselves.
+  if (typeof stream.ended === "boolean" && typeof stream.errored === "boolean") {
+    const end = () => {
+      if (isIterated()) return;
+      if (stream.aborted) ending.stopped();
+      else if (stream.errored) ending.failed(new Error("The stream failed"));
+      else ending.ended();
+    };
+    // Later, so that the span of the LLM call ends first, and a method the app
+    // is waiting for reports the error itself.
+    const onEnd = () => void setTimeout(end, 0);
+    if (stream.ended) onEnd();
+    else stream.on("end", onEnd);
   }
 }
 
@@ -157,40 +249,10 @@ export function wrapAsyncIterable<T>(
   source: AsyncIterable<T>,
   callbacks: ResponseCallbacks<T>,
 ): any {
-  // One stream, one finalize, however it is consumed (iteration, a reader,
-  // cancel(), or garbage collection).
-  const state = { settled: false };
+  const ending = createStreamEnding(callbacks, (source as { controller?: { signal?: AbortSignal } }).controller?.signal);
+  const { ended, stopped, failed } = ending;
   const unregisterToken = {};
-  const finalizeOnce = (status: ResponseEnd) => {
-    if (state.settled) return;
-    state.settled = true;
-    dropped.unregister(unregisterToken);
-    try {
-      callbacks.finalize(status);
-    } catch (e) {
-      NetraLogger.error("netra: finalize callback error", e);
-    }
-  };
-  /** The app stopped before the end of the stream. */
-  const stopped = () => finalizeOnce(callbacks.isComplete?.() ? "ok" : "cancelled");
-  /** The stream ended by itself. The streams of the OpenAI SDK also do that when they are aborted. */
-  const ended = () => {
-    const { controller } = source as { controller?: { signal?: AbortSignal } };
-    if (callbacks.signal?.aborted || controller?.signal?.aborted) stopped();
-    else finalizeOnce("ok");
-  };
-  const failed = (error: unknown) => {
-    if (callbacks.signal?.aborted || isAbortError(error)) return stopped();
-    // Reading on after an error must not record it on an ended span.
-    if (!state.settled) {
-      try {
-        callbacks.onError(error);
-      } catch {
-        NetraLogger.error("netra: onError callback error", error);
-      }
-    }
-    finalizeOnce("error");
-  };
+  let isIterated = false;
   const received = (chunk: T) => {
     try {
       callbacks.onChunk?.(chunk);
@@ -200,59 +262,69 @@ export function wrapAsyncIterable<T>(
   };
 
   /**
-   * `owner` is the wrapped stream the iterator came from. The iterator keeps
-   * a strong reference to it: `for await (const c of await create(...))`
-   * holds only the iterator, and without this reference the stream could be
+   * `owner` is the wrapped stream the iterator came from. The iterator and its
+   * pending reads keep it alive: `for await (const c of await create(...))`
+   * holds only the iterator, and without this the stream could be
    * garbage-collected mid-loop, ending its span after the first chunk.
+   *
+   * With `staysOpen`, leaving the loop does not end the stream, so the app can
+   * read on later.
    */
-  function createWrappedIterator(owner?: object): AsyncIterator<T> {
-    const iterator = source[Symbol.asyncIterator]();
-
-    const wrapped: AsyncIterator<T> = {
-      async next(value?: any) {
-        try {
-          const result = await callbacks.withContext(() => iterator.next(value));
-          if (result.done) ended();
-          else received(result.value);
-          return result;
-        } catch (e) {
-          failed(e);
+  function observeIterator(iterator: AsyncIterator<T>, owner: object, staysOpen = false): AsyncIterator<T> {
+    isIterated = true;
+    async function next(value?: any) {
+      try {
+        const result = await callbacks.withContext(() => iterator.next(value));
+        if (result.done) ended();
+        else received(result.value);
+        return result;
+      } catch (e) {
+        failed(e);
+        throw e;
+      }
+    }
+    async function doReturn(value?: any) {
+      try {
+        const result = await callbacks.withContext(
+          () => iterator.return?.(value) ?? { done: true as const, value },
+        );
+        if (!staysOpen) stopped();
+        return result;
+      } catch (e) {
+        failed(e);
+        throw e;
+      }
+    }
+    async function doThrow(e?: any) {
+      try {
+        const result = await callbacks.withContext(() => {
+          if (iterator.throw) return iterator.throw(e);
           throw e;
-        }
-      },
-      async return(value?: any) {
-        try {
-          const result = await callbacks.withContext(
-            () => iterator.return?.(value) ?? { done: true as const, value },
-          );
-          stopped();
-          return result;
-        } catch (e) {
-          failed(e);
-          throw e;
-        }
-      },
-      async throw(e?: any) {
-        try {
-          const result = await callbacks.withContext(() => {
-            if (iterator.throw) return iterator.throw(e);
-            throw e;
-          });
-          if (result.done) stopped();
-          return result;
-        } catch (err) {
-          failed(err);
-          throw err;
-        }
-      },
-    };
-    if (owner) keepAlive(wrapped, owner);
-    return wrapped;
+        });
+        if (result.done) stopped();
+        return result;
+      } catch (err) {
+        failed(err);
+        throw err;
+      }
+    }
+    return keepAlive(
+      {
+        next: (value?: any) => keepAlive(next(value), owner),
+        return: (value?: any) => keepAlive(doReturn(value), owner),
+        throw: (e?: any) => keepAlive(doThrow(e), owner),
+        // As built-in async iterators do.
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      } as AsyncIterableIterator<T>,
+      owner,
+    );
   }
 
-  /** The same stream as a new ReadableStream, whose chunks pass through the wrapped iterator. */
+  /** The same stream as a new ReadableStream, whose chunks pass through an observed iterator. */
   function createObservedStream(owner: object): ReadableStream<T> {
-    const iterator = createWrappedIterator(owner);
+    const iterator = observeIterator(source[Symbol.asyncIterator](), owner);
     return new ReadableStream<T>(
       {
         async pull(controller) {
@@ -266,6 +338,12 @@ export function wrapAsyncIterable<T>(
       },
       { highWaterMark: 0 },
     );
+  }
+
+  /** The app reads the raw stream from now on. Its events may end the span, and dropping it says nothing. */
+  function handOver(): void {
+    dropped.unregister(unregisterToken);
+    dropped.register(source, ending.unknown, unregisterToken);
   }
 
   let directIterator: AsyncIterator<T> | null = null;
@@ -284,7 +362,7 @@ export function wrapAsyncIterable<T>(
       get(r, prop) {
         const value = r[prop];
         if (prop === "read" && typeof value === "function") {
-          return async (...args: any[]) => {
+          const read = async (...args: any[]) => {
             try {
               const result = await callbacks.withContext(() => value.apply(r, args));
               if (result?.done) ended();
@@ -295,6 +373,7 @@ export function wrapAsyncIterable<T>(
               throw e;
             }
           };
+          return (...args: any[]) => keepAlive(read(...args), owner);
         }
         if (prop === "cancel" && typeof value === "function") {
           return async (...args: any[]) => {
@@ -310,57 +389,80 @@ export function wrapAsyncIterable<T>(
     } as ProxyHandler<any> & { owner: object });
   };
 
-  // `proxy` must stay out of every closure created in this function: the
-  // registry's held callback closes over this scope, and a reference to the
-  // proxy from there would keep it alive forever. The handler reaches it as
-  // `receiver` instead.
-  const proxy = new Proxy(source, {
+  const proxy: object = new Proxy(source, {
     get(target, prop, receiver) {
-      if (prop === Symbol.asyncIterator) {
-        return () => createWrappedIterator(receiver);
-      }
-      if (prop === "getReader" && typeof (target as any).getReader === "function") {
-        return (...args: any[]) => wrapReader((target as any).getReader(...args), receiver);
-      }
-      if (prop === "cancel" && typeof (target as any).cancel === "function") {
-        return async (...args: any[]) => {
-          try {
-            return await (target as any).cancel(...args);
-          } finally {
-            stopped();
-          }
-        };
-      }
-      if (prop === "tee" && typeof (target as any).tee === "function") {
-        return () => {
-          const branches = (target as any).tee() as AsyncIterable<T>[];
-          // From now on the branches end the span.
-          dropped.unregister(unregisterToken);
-          return wrapBranches(branches, { ...callbacks, finalize: finalizeOnce });
-        };
-      }
-      if ((prop === "pipeTo" || prop === "pipeThrough") && typeof (target as any)[prop] === "function") {
-        return (...args: any[]) => (createObservedStream(receiver) as any)[prop](...args);
-      }
-      if (prop === "values" && typeof (target as any).values === "function") {
-        return () => createObservedStream(receiver).values();
-      }
-      if (typeof prop === "string" && ITERATOR_METHODS.has(prop)) {
-        if (!directIterator) directIterator = createWrappedIterator();
-        return (directIterator as any)[prop].bind(directIterator);
-      }
       const value = (target as any)[prop];
-      // SDK streams build their ReadableStream from `this[Symbol.asyncIterator]()`;
-      // calling it on the proxy keeps reads going through the wrapped iterator,
-      // so `new Response(stream.toReadableStream())` still ends the span.
-      if (prop === "toReadableStream" && typeof value === "function") {
-        return value.bind(receiver);
+      // Node itself takes the raw web stream this way, for example in Readable.fromWeb().
+      if (typeof prop === "symbol" && prop.description === "kState") handOver();
+      if (typeof value !== "function" || prop === "constructor") return value;
+      const call = (...args: any[]) => value.apply(target, args);
+      switch (prop) {
+        case "values":
+          if (typeof (target as any).getReader !== "function") break;
+        // falls through: a ReadableStream's values() is its iterator
+        case Symbol.asyncIterator:
+          return (...args: any[]) => observeIterator(call(...args), receiver, args[0]?.preventCancel === true);
+        case "getReader":
+          return (...args: any[]) => wrapReader(call(...args), receiver);
+        case "cancel":
+          return async (...args: any[]) => {
+            try {
+              return await call(...args);
+            } finally {
+              stopped();
+            }
+          };
+        case "tee":
+          return () => {
+            const branches = call() as AsyncIterable<T>[];
+            // From now on the branches end the span.
+            dropped.unregister(unregisterToken);
+            return wrapBranches(branches, { ...callbacks, finalize: ending.finalize });
+          };
+        case "pipeTo":
+        case "pipeThrough":
+          return (...args: any[]) => {
+            // With this option the app can read on after a failed pipe, so nothing may stand in between.
+            if (!args[1]?.preventCancel) return (createObservedStream(receiver) as any)[prop](...args);
+            handOver();
+            const result = call(...args);
+            if (prop === "pipeThrough") return result;
+            return keepAlive(result.then((done: unknown) => (ended(), done)), receiver);
+          };
+        case "next":
+        case "return":
+        case "throw":
+          directIterator ??= observeIterator(source[Symbol.asyncIterator](), receiver);
+          return keepAlive((directIterator as any)[prop].bind(directIterator), receiver);
+        case "toReadableStream":
+          // SDK streams build their ReadableStream from `this[Symbol.asyncIterator]()`;
+          // calling it on the proxy keeps reads going through the wrapped iterator,
+          // so `new Response(stream.toReadableStream())` still ends the span.
+          return value.bind(receiver);
       }
-      if (typeof value === "function") return value.bind(target);
-      return value;
+      return (...args: any[]) => {
+        handOver();
+        const result = call(...args);
+        if (result === target) return receiver;
+        if (isNativePromise(result) && READS_EVERYTHING.has(String(prop))) {
+          return keepAlive(
+            result.then(
+              (done) => (ended(), done),
+              (error) => {
+                failed(error);
+                throw error;
+              },
+            ),
+            receiver,
+          );
+        }
+        const isPending = isNativePromise(result) || typeof result?.next === "function";
+        return isPending ? keepAlive(result, receiver) : result;
+      };
     },
   });
   dropped.register(proxy, stopped, unregisterToken);
+  observeEvents(source, ending, () => isIterated);
   return proxy;
 }
 
@@ -372,6 +474,7 @@ export function wrapAsyncIterable<T>(
 function wrapBranches<T>(branches: AsyncIterable<T>[], callbacks: ResponseCallbacks<T>): any[] {
   let recorded = 0;
   let reading = branches.length;
+  let isUnknown = false;
   return branches.map((branch) => {
     let read = 0;
     return wrapAsyncIterable(branch, {
@@ -384,8 +487,11 @@ function wrapBranches<T>(branches: AsyncIterable<T>[], callbacks: ResponseCallba
       // The other branch may still bring the rest, such as the token counts.
       isComplete: () => false,
       finalize: (status) => {
-        if (status !== "cancelled") callbacks.finalize(status);
-        else if (--reading === 0) callbacks.finalize(callbacks.isComplete?.() ? "ok" : "cancelled");
+        if (status === "ok" || status === "error") return callbacks.finalize(status);
+        isUnknown ||= status === "unknown";
+        if (--reading > 0) return;
+        if (callbacks.isComplete?.()) callbacks.finalize("ok");
+        else callbacks.finalize(isUnknown ? "unknown" : "cancelled");
       },
     });
   });

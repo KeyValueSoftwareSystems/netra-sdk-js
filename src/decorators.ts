@@ -6,7 +6,7 @@ import { context, trace, Span, SpanStatusCode } from "@opentelemetry/api";
 import { Config } from "./config";
 import { CANCELLED_ATTRIBUTE, isTraceContentEnabled } from "./instrumentation/utils";
 import { NetraLogger } from "./netraLogger";
-import { runWithEntity } from "./session-manager";
+import { captureEntityScope, runWithEntity } from "./session-manager";
 import { SpanType, DecoratorOptions } from "./types";
 import { ResponseEnd, wrapResponse } from "./utils/response-handler";
 import { safeStringify } from "./utils/serialization";
@@ -39,18 +39,11 @@ function spanHasOutput(span: Span): boolean {
   return false;
 }
 
-/**
- * Serialize at most twice the attribute limit: enough for the serialization
- * layer to cut the value as valid JSON, without stringifying huge arguments
- * or results in full first (JS-MEM-007, JS-PERF-012).
- */
-const serializeBudget = (): number => Config.SPAN_ATTRIBUTE_MAX_SIZE * 2;
-
 function addInputAttributes(span: Span, args: any[], entityType: string): void {
   span.setAttribute(`${Config.LIBRARY_NAME}.entity.type`, entityType);
   // traceContent: false must keep function arguments out of the trace (JS-SEC-004).
   if (args.length > 0 && isTraceContentEnabled()) {
-    span.setAttribute("input", safeStringify(args, { maxLength: serializeBudget() }));
+    span.setAttribute("input", safeStringify(args));
   }
 }
 
@@ -58,7 +51,7 @@ function addOutputAttributes(span: Span, result: any): void {
   // Skip if the user already set output explicitly inside the decorated function
   if (result === undefined || !isTraceContentEnabled() || spanHasOutput(span)) return;
   try {
-    span.setAttribute("output", safeStringify(result, { maxLength: serializeBudget() }));
+    span.setAttribute("output", safeStringify(result));
   } catch (e) {
     span.setAttribute("output_error", String(e));
   }
@@ -116,8 +109,10 @@ function createFunctionWrapper<T extends AnyFunction>(
             addInputAttributes(span, args, entityType);
             const result = await (func as AsyncFunction).call(this, ...args);
             const spanCtx = trace.setSpan(context.active(), span);
+            // The body of a generator runs only when it is read, outside this call.
+            const inEntityScope = captureEntityScope();
             return wrapResponse(result, {
-              withContext: (fn) => context.with(spanCtx, fn),
+              withContext: (fn) => inEntityScope(() => context.with(spanCtx, fn)),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
               finalize: (end) => cleanup(span, end),
@@ -137,8 +132,10 @@ function createFunctionWrapper<T extends AnyFunction>(
             addInputAttributes(span, args, entityType);
             const result = (func as AnyFunction).call(this, ...args);
             const spanCtx = trace.setSpan(context.active(), span);
+            // The body of a generator runs only when it is read, outside this call.
+            const inEntityScope = captureEntityScope();
             return wrapResponse(result, {
-              withContext: (fn) => context.with(spanCtx, fn),
+              withContext: (fn) => inEntityScope(() => context.with(spanCtx, fn)),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
               finalize: (end) => cleanup(span, end),

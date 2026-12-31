@@ -1,5 +1,16 @@
+import { Config } from "../../config";
+
 export interface SafeStringifyOptions {
+  /** Default: twice the attribute size limit, enough for the final cut to leave valid JSON that fills it. */
   maxLength?: number;
+}
+
+const DEFAULT_ATTRIBUTE_MAX_SIZE = 30_000;
+
+/** The first `maxLength` characters. A plain slice() would keep the whole original in memory. */
+export function cutText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return Buffer.from(text.slice(0, maxLength), "utf16le").toString("utf16le");
 }
 
 const TRUNCATED = '"[TRUNCATED]"';
@@ -35,7 +46,8 @@ function hasMoreKeysThan(val: object, limit: number): boolean {
 class BoundedJsonWriter {
   /** Characters left, without what the open arrays and objects have reserved. */
   private room: number;
-  private readonly seen = new WeakSet<object>();
+  /** The arrays and objects being written, from the outermost in. */
+  private readonly ancestors = new Set<object>();
 
   constructor(maxLength: number) {
     this.room = maxLength;
@@ -65,15 +77,20 @@ class BoundedJsonWriter {
     }
     if (val === null) return this.text("null");
     if (val instanceof String || val instanceof Number || val instanceof Boolean) return this.write(val.valueOf(), key);
-    if (this.seen.has(val)) return this.string("[Circular]");
-    this.seen.add(val);
+    if (this.ancestors.has(val)) return this.string("[Circular]");
     const name = val.constructor?.name;
     if (name && name !== "Object" && name !== "Array" && hasMoreKeysThan(val, MAX_INSTANCE_KEYS)) {
       return this.string(`[${name}]`);
     }
     if (this.room < CONTAINER_RESERVE + MIN_ITEM_LENGTH) return this.text(TRUNCATED);
+    const roomBefore = this.room;
     this.room -= CONTAINER_RESERVE;
-    return Array.isArray(val) ? this.array(val) : this.object(val);
+    this.ancestors.add(val);
+    const text = Array.isArray(val) ? this.array(val) : this.object(val);
+    // Only while it is written: the same object may come again next to this one.
+    this.ancestors.delete(val);
+    this.room = roomBefore - text.length;
+    return text;
   }
 
   private array(items: unknown[]): string {
@@ -129,16 +146,16 @@ class BoundedJsonWriter {
  * Handles circular references, functions, symbols, bigints, binary data and
  * large class instances gracefully. Never throws.
  *
- * When called without options, performs pure serialization with no truncation.
- * Pass `{ maxLength }` to bound the work as well as the result: once the limit
- * is reached, the rest of an array or object is replaced with one
+ * `maxLength` bounds the work as well as the result, also for a value that holds
+ * the same objects many times: once the limit is reached, the rest of an array or object is replaced with one
  * "[TRUNCATED]" and not read, and the result is still valid JSON
  * (JS-MEM-007, JS-PERF-012).
  */
 export function safeStringify(value: unknown, options?: SafeStringifyOptions): string {
-  const maxLength = options?.maxLength || Infinity;
+  const attributeLimit = Config.SPAN_ATTRIBUTE_MAX_SIZE > 0 ? Config.SPAN_ATTRIBUTE_MAX_SIZE : DEFAULT_ATTRIBUTE_MAX_SIZE;
+  const maxLength = options?.maxLength || attributeLimit * 2;
 
-  if (typeof value === "string") return value.length > maxLength ? value.slice(0, maxLength) : value;
+  if (typeof value === "string") return cutText(value, maxLength);
   if (value === null) return "null";
   if (value === undefined) return "undefined";
 
