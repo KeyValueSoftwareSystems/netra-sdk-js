@@ -47,10 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Netra Key No Longer Sent to Traceloop**: If `NETRA_API_KEY` was set but no endpoint was, `Netra.init()` made the Traceloop library, which the SDK uses internally, request prompts from `api.traceloop.com` with your Netra API key in the `Authorization` header. If that request failed, the app got an unhandled rejection. The SDK no longer makes this request, whatever `TRACELOOP_SYNC_ENABLED` is set to. If you ran the SDK with `NETRA_API_KEY` set and without `NETRA_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, create a new Netra API key and delete the old one.
 - **API Key Stays on the Netra Host**: API calls follow a redirect only on the same origin, or from `http` to `https` on the same host, and at most 3 times. Before, API calls sent `x-api-key` to any host a redirect named, including dataset, prompt and simulation calls.
 - **Simulation Attachments Are Checked**: Attachments are downloaded only from public addresses over `https`, unless the host is allowed. The address is checked again when connecting and for each redirect. URLs with credentials are refused. Internal IP addresses are not included in the failure sent to Netra.
 - **App Credentials Stay in the App**: Default headers and interceptors that your app sets on the global `axios` are no longer applied to simulation calls and attachment downloads. Before, an `Authorization` header set there was also sent to the file host.
-- **No Credentials in Logs**: API calls with an endpoint such as `https://user:password@host` fail without printing the password.
+- **No Credentials in Logs**: API calls with an endpoint such as `https://user:password@host` fail without printing the password, and debug mode prints the endpoint without it.
 - **Response Size Limit**: API responses over 50 MiB are refused.
 
 ## [1.14.0] - 2026-12-02
