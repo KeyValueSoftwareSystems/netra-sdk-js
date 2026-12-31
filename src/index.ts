@@ -674,7 +674,10 @@ export class Netra {
         withContext: (fn) => spanWrapper.withActive(fn),
         onError: (e) =>
           spanWrapper.setError(e instanceof Error ? e.message : String(e)),
-        finalize: (end) => (end === "cancelled" ? spanWrapper.setCancelled() : spanWrapper).end(),
+        finalize: (end) => {
+          if (end === "cancelled" || end === "unknown") spanWrapper.setWithoutOutcome(end);
+          spanWrapper.end();
+        },
       }) as T;
     });
   }

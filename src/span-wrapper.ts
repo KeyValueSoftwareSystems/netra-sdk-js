@@ -96,7 +96,7 @@ export class SpanWrapper {
       }
     }
 
-    this.setAttribute(`${Config.LIBRARY_NAME}.status`, this.status);
+    if (this.status !== "unknown") this.setAttribute(`${Config.LIBRARY_NAME}.status`, this.status);
 
     if (this.span) {
       for (const [key, value] of Object.entries(this.attributes)) {
@@ -188,11 +188,14 @@ export class SpanWrapper {
     return this;
   }
 
-  /** @internal The app stopped reading the stream this span covers, which is neither a success nor an error. */
-  setCancelled(): this {
+  /**
+   * @internal The stream this span covers has no known outcome: the app stopped
+   * reading it, or read it in a way Netra can't see. The span gets no status.
+   */
+  setWithoutOutcome(end: "cancelled" | "unknown"): this {
     if (this.status !== "pending") return this;
-    this.status = "cancelled";
-    this.span?.setAttribute(CANCELLED_ATTRIBUTE, true);
+    this.status = end;
+    if (end === "cancelled") this.span?.setAttribute(CANCELLED_ATTRIBUTE, true);
     return this;
   }
 

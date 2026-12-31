@@ -8,7 +8,11 @@ import * as vm from "node:vm";
 import { PassThrough, Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SpanStatusCode, trace } from "@opentelemetry/api";
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+
 import { captureUnhandledRejections } from "../__fixtures__/llm-test-utils";
+import { Netra } from "../index";
 import { ResponseCallbacks, wrapAsyncIterable } from "./response-handler";
 
 v8.setFlagsFromString("--expose-gc");
@@ -152,6 +156,20 @@ describe("a stream read to the end is not cancelled when", () => {
     await untilEnded(seen);
     expect(seen.ends).toEqual(["unknown"]);
   });
+});
+
+it.each([
+  ["read in a way Netra can't see", (s: any) => void s.readSomehow(), { code: SpanStatusCode.UNSET, status: undefined, cancelled: undefined }],
+  ["dropped unread", () => {}, { code: SpanStatusCode.UNSET, status: "cancelled", cancelled: true }],
+])("Netra.startActiveSpan claims no success for a stream that is %s", async (_label, use, expected) => {
+  const memory = new InMemorySpanExporter();
+  const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(memory)] });
+  trace.setGlobalTracerProvider(provider);
+  (() => use(Netra.startActiveSpan("stream", () => ({ async *[Symbol.asyncIterator]() { yield 1; }, readSomehow() {} }))))();
+  for (let i = 0; i < 200 && memory.getFinishedSpans().length === 0; i++) await tick();
+  trace.disable();
+  const [{ status, attributes }] = memory.getFinishedSpans();
+  expect({ code: status.code, status: attributes["netra.status"], cancelled: attributes["netra.entity.cancelled"] }).toEqual(expected);
 });
 
 describe("a Node stream", () => {
