@@ -42,6 +42,8 @@ describe("download guard", () => {
     "file:///etc/passwd",
     "https://169.254.169.254/latest/meta-data/",
     "https://localhost/file",
+    "https://localhost./file",
+    "https://files.localhost./file",
     "https://10.0.0.5/internal",
     "https://[::1]/x",
     "https://[::ffff:127.0.0.1]/x",
@@ -75,6 +77,8 @@ describe("download guard", () => {
       ["::ffff:10.0.0.5", "http://[::ffff:a00:5]/a", true],
       ["files.corp", "file://files.corp/etc/passwd", false],
       [",", "http://files.corp/a", false],
+      ["files.corp", "http://files.corp./a", true],
+      ["files.corp.", "http://files.corp/a", true],
     ])("list '%s', URL %s: allowed = %s", (list, url, allowed) => {
       vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", list);
       if (allowed) expect(() => checkDownloadUrl(url)).not.toThrow();
@@ -145,10 +149,11 @@ describe("download guard", () => {
     it("refuses to connect when a download host resolves to a private address (rebinding, redirects)", async () => {
       resolveToLoopback("files.example.test", "redirect.example.test");
       await withServer(async (port) => {
-        const agents = new DownloadAgents(new URL("https://files.example.test/a.png"));
+        const agents = new DownloadAgents();
+        agents.addTarget(new URL("https://files.example.test/a.png"));
         try {
           await expect(get(`http://files.example.test:${port}/`, agents.httpAgent)).rejects.toThrow(/private address/);
-          // A redirect target becomes a download host once beforeRedirect adds it.
+          // A redirect target becomes a download host once it is added.
           agents.addTarget(new URL("https://redirect.example.test/b.png"));
           await expect(get(`http://redirect.example.test:${port}/`, agents.httpAgent)).rejects.toThrow(/private address/);
         } finally {
@@ -160,7 +165,8 @@ describe("download guard", () => {
     it("resolves other hosts (such as a proxy) normally", async () => {
       resolveToLoopback("proxy.example.test");
       await withServer(async (port) => {
-        const agents = new DownloadAgents(new URL("https://files.example.test/a.png"));
+        const agents = new DownloadAgents();
+        agents.addTarget(new URL("https://files.example.test/a.png"));
         try {
           await expect(get(`http://proxy.example.test:${port}/`, agents.httpAgent)).resolves.toBe("ok");
         } finally {

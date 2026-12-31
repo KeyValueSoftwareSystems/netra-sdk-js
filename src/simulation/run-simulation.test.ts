@@ -1,4 +1,5 @@
 /** `Netra.simulation.runSimulation` against a local API server. */
+import axios from "axios";
 import http from "node:http";
 import dns from "node:dns";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import {
     sendJson,
     serve,
     serveHttpsUpgrade,
+    serveProxy,
 } from "../__fixtures__/local-server";
 import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
@@ -280,7 +282,7 @@ describe("runSimulation attachments", () => {
             redirect(res, 302, "https://10.0.0.5/internal");
         });
         const { error } = await runWithAttachment(`${files.url}/a.txt`);
-        expect(error).toContain("10.0.0.5");
+        expect(error).toContain("private or local address");
         expect(files.seen.map((r) => r.url)).toEqual(["/a.txt", "/b.txt"]);
     });
 
@@ -305,7 +307,7 @@ describe("runSimulation attachments", () => {
         const files = await fileServer();
         vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as never);
         const { error } = await runWithAttachment(`https://files.example.test:${files.port}/a.txt`);
-        expect(error).toContain("resolves to a private address (10.0.0.5)");
+        expect(error).toContain("files.example.test resolves to a private address");
         expect(files.seen).toEqual([]);
     });
 
@@ -318,9 +320,35 @@ describe("runSimulation attachments", () => {
         }) as any);
         const tls = await serveHttpsUpgrade(200);
         const { error } = await runWithAttachment(`https://files.example.test:${tls.port}/a.txt`);
-        expect(error).toContain("resolves to a private address (127.0.0.1)");
+        expect(error).toContain("resolves to a private address");
         expect(tls.connections).toEqual({ plain: 0, tls: 0 });
     });
+
+    it("keeps internal addresses in the local log and out of the failure sent to Netra", async () => {
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "10.20.30.40", family: 4 }] as never);
+        const files = await serve((request, res) =>
+            redirect(res, 302, request.url === "/ip" ? "https://10.20.30.41/x" : "https://vault.corp.test/x"),
+        );
+        const closed = await serve(() => {});
+        await runAndExpectNoAddress(`${files.url}/ip`, "10.20.30.41");
+        await runAndExpectNoAddress(`${files.url}/name`, "10.20.30.40");
+        await closeServers();
+        await runAndExpectNoAddress(`${closed.url}/a.txt`, "127.0.0.1");
+    });
+
+    /** Run with an attachment that fails, and compare the local log with the PATCH sent to Netra. */
+    async function runAndExpectNoAddress(downloadUrl: string, address: string) {
+        const api = await serve((request, res) =>
+            answer(request, res, [{ fileName: "a.txt", contentType: "text/plain", downloadUrl }]),
+        );
+        await simulationFor(`http://localhost:${api.port}`).runSimulation(options(new RecordingTask()));
+        const reasons = failureReports(api.seen).map((r) => r.body.failureReason);
+        expect(reasons).toHaveLength(1);
+        expect(reasons[0]).toContain("Failed to download file 'a.txt'");
+        expect(reasons[0]).not.toContain(address);
+        expect(loggedText()).toContain(address);
+    }
 
     it("refuses a file over NETRA_SIMULATION_MAX_FILE_BYTES", async () => {
         vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
@@ -329,5 +357,168 @@ describe("runSimulation attachments", () => {
         expect((await runWithAttachment(`${files.url}/a.txt`)).error).toContain("8");
         vi.stubEnv("NETRA_SIMULATION_MAX_FILE_BYTES", "9");
         expect((await runWithAttachment(`${files.url}/a.txt`)).task.turns).toBe(1);
+    });
+});
+
+describe("runSimulation behind a proxy", () => {
+    /** Send traffic through `proxy`, except to the local test servers and the hosts in `noProxy`. */
+    function useProxy(proxy: { url: string }, noProxy = "") {
+        for (const name of ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"]) vi.stubEnv(name, proxy.url);
+        for (const name of ["no_proxy", "NO_PROXY"]) vi.stubEnv(name, `localhost,127.0.0.1,${noProxy}`);
+    }
+
+    /** Local DNS that knows the given names only. */
+    function stubDns(names: Record<string, string>, code = "ENOTFOUND") {
+        const failure = (host: string) => Object.assign(new Error(`getaddrinfo ${code} ${host}`), { code, syscall: "getaddrinfo" });
+        vi.spyOn(dns.promises, "lookup").mockImplementation((async (host: string) => {
+            if (!names[host]) throw failure(host);
+            return [{ address: names[host], family: 4 }];
+        }) as never);
+        const lookup = dns.lookup;
+        vi.spyOn(dns, "lookup").mockImplementation(((host: string, opts: any, callback: any) => {
+            if (!host.endsWith(".test")) return (lookup as any)(host, opts, callback);
+            if (!names[host]) return callback(failure(host));
+            callback(null, [{ address: names[host], family: 4 }]);
+        }) as any);
+    }
+
+    async function runWithAttachment(downloadUrl: string) {
+        const api = await serve((request, res) =>
+            answer(request, res, [{ fileName: "a.txt", contentType: "text/plain", downloadUrl }]),
+        );
+        const task = new RecordingTask();
+        const result = await simulationFor(`http://localhost:${api.port}`).runSimulation({ ...options(task), maxTurns: 1 });
+        return { task, error: result?.failed[0]?.error };
+    }
+
+    it("sends API calls through the proxy", async () => {
+        const proxy = await serveProxy((_url, res) => sendJson(res, {}));
+        useProxy(proxy);
+        await simulationFor("http://netra.example.test").runSimulation(options(new RecordingTask()));
+        expect(proxy.seen).toEqual(["POST http://netra.example.test/evaluations/test_run/multi-turn/initialize"]);
+    });
+
+    it("refuses a redirect of an API call to another host", async () => {
+        const proxy = await serveProxy((_url, res) => redirect(res, 307, "http://other.example.test/x"));
+        useProxy(proxy);
+        await simulationFor("http://netra.example.test").runSimulation(options(new RecordingTask()));
+        expect(proxy.seen).toHaveLength(1);
+        expect(loggedText()).toContain("http://other.example.test");
+    });
+
+    it("downloads an attachment through the proxy", async () => {
+        const proxy = await serveProxy((_url, res) => res.end("file body"));
+        useProxy(proxy);
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "files.example.test");
+        const { task } = await runWithAttachment("http://files.example.test/a.txt");
+        expect(proxy.seen).toEqual(["GET http://files.example.test/a.txt"]);
+        expect(Buffer.from(task.files![0].data, "base64").toString()).toBe("file body");
+    });
+
+    it.each(["ENOTFOUND", "EAI_AGAIN"])("lets the proxy resolve a name that local DNS answers with %s", async (code) => {
+        const proxy = await serveProxy();
+        useProxy(proxy);
+        stubDns({}, code);
+        await runWithAttachment("https://bucket.public.test/a.txt");
+        expect(proxy.seen).toEqual(["CONNECT bucket.public.test:443"]);
+    });
+
+    it("lets the proxy resolve a redirect target that local DNS does not know", async () => {
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        const proxy = await serveProxy();
+        useProxy(proxy);
+        stubDns({});
+        const files = await serve((_request, res) => redirect(res, 302, "https://bucket.public.test/a.txt"));
+        await runWithAttachment(`${files.url}/a.txt`);
+        expect(proxy.seen).toEqual(["CONNECT bucket.public.test:443"]);
+    });
+
+    it.each([
+        { name: "other DNS failures", code: "ESERVFAIL", noProxy: "" },
+        { name: "a host excluded by NO_PROXY", code: "ENOTFOUND", noProxy: "bucket.public.test" },
+    ])("still fails for $name", async ({ code, noProxy }) => {
+        const proxy = await serveProxy();
+        useProxy(proxy, noProxy);
+        stubDns({}, code);
+        const { error } = await runWithAttachment("https://bucket.public.test/a.txt");
+        expect(error).toContain(code);
+        expect(proxy.seen).toEqual([]);
+    });
+
+    it("refuses a name that local DNS resolves to a private address, first or after a redirect", async () => {
+        const target = "https://internal.corp.test/x";
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        const proxy = await serveProxy();
+        useProxy(proxy);
+        stubDns({ "internal.corp.test": "10.0.0.7" });
+        const files = await serve((_request, res) => redirect(res, 302, target));
+        for (const url of [target, `${files.url}/a.txt`]) {
+            const { error } = await runWithAttachment(url);
+            expect(error).toContain("internal.corp.test resolves to a private address");
+        }
+        expect(files.seen).toHaveLength(1);
+        expect(proxy.seen).toEqual([]);
+    });
+});
+
+describe("runSimulation in an app that changed axios.defaults", () => {
+    const saved = { ...axios.defaults, headers: structuredClone({ ...axios.defaults.headers }) };
+    const interceptors: number[] = [];
+
+    afterEach(() => {
+        for (const key of Object.keys(axios.defaults)) delete (axios.defaults as Record<string, unknown>)[key];
+        Object.assign(axios.defaults, saved, { headers: structuredClone(saved.headers) });
+        interceptors.splice(0).forEach((id) => axios.interceptors.request.eject(id));
+    });
+
+    function addAppCredentials() {
+        axios.defaults.headers.common.Authorization = "Bearer app-token";
+        axios.defaults.headers.get["X-App-Get"] = "app-token";
+        axios.defaults.headers.post["X-App-Post"] = "app-token";
+        (axios.defaults.headers as Record<string, unknown>)["X-App-All"] = "app-token";
+        axios.defaults.auth = { username: "app", password: "app-token" };
+        axios.defaults.params = { token: "app-token" };
+        interceptors.push(axios.interceptors.request.use((config) => {
+            config.headers.set("X-App-Interceptor", "app-token");
+            return config;
+        }));
+    }
+
+    it.each(["fetch", "http"])("keeps the redirect rules with the %s adapter", async (adapter) => {
+        axios.defaults.adapter = adapter as "fetch";
+        axios.defaults.maxRedirects = 21;
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        const other = await serve((_request, res) => res.end("internal"));
+        const files = await serve((_request, res) => redirect(res, 302, `http://127.0.0.2:${other.port}/x`));
+        const api = await serve((request, res) => {
+            if (request.url.endsWith("/agent-response") || request.method === "PATCH") return redirect(res, 307, `${other.url}/steal`);
+            answer(request, res, [{ fileName: "a.txt", contentType: "", downloadUrl: `${files.url}/a.txt` }]);
+        });
+        const withFile = await simulationFor(`http://localhost:${api.port}`).runSimulation(options(new RecordingTask()));
+        expect(withFile?.failed[0].error).toContain("Failed to download file");
+
+        const plainApi = await serve((request, res) =>
+            request.url.endsWith("/agent-response") ? redirect(res, 307, `${other.url}/steal`) : answer(request, res),
+        );
+        const plain = await simulationFor(plainApi.url).runSimulation(options(new RecordingTask()));
+        expect(plain?.failed[0].error).toBe("Failed to get conversation response");
+        expect(other.seen).toEqual([]);
+    });
+
+    it("sends none of the app's credentials to the file host or to Netra", async () => {
+        addAppCredentials();
+        vi.stubEnv("NETRA_SIMULATION_ALLOWED_FILE_HOSTS", "127.0.0.1");
+        const files = await serve((_request, res) => res.end("file body"));
+        const api = await serve((request, res) =>
+            answer(request, res, [{ fileName: "a.txt", contentType: "text/plain", downloadUrl: `${files.url}/a.txt` }]),
+        );
+        const task = new RecordingTask();
+        await simulationFor(`http://localhost:${api.port}`).runSimulation({ ...options(task), maxTurns: 1 });
+
+        expect(task.turns).toBe(1);
+        const requests = [...files.seen, ...api.seen].map(({ url, headers }) => ({ url, headers }));
+        expect(JSON.stringify(requests)).not.toMatch(/app-token|x-app|authorization":"Basic/i);
+        expect(api.seen.every((r) => r.headers["content-type"] === "application/json")).toBe(true);
+        expect(api.seen.every((r) => r.headers["x-api-key"] === "fake-key")).toBe(true);
     });
 });

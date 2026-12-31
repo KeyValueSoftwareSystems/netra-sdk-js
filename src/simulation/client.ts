@@ -1,15 +1,15 @@
-import axios, { AxiosInstance, AxiosResponse, AxiosError } from "axios";
+import axios, { Axios, AxiosResponse, AxiosError } from "axios";
 import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
 import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect } from "../utils/redirects";
 import { ConversationResponse, SimulationItem } from "./models";
+import { createPrivateAxios, MAX_TIMER_MS } from "./private-axios";
 import { parseFiles } from "./utils";
 
 const LOG_PREFIX = "netra.simulation";
 const DEFAULT_TIMEOUT = 10000; // 10 seconds in milliseconds
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * Result from initializing a simulation run (two-phase flow).
@@ -23,7 +23,7 @@ export interface InitializeRunResult {
  * Internal HTTP client for simulation API endpoints.
  */
 export class SimulationHttpClient {
-    private client: AxiosInstance | null = null;
+    private client: Axios | null = null;
     private timeoutMs = DEFAULT_TIMEOUT;
 
     constructor(config: Config) {
@@ -33,7 +33,7 @@ export class SimulationHttpClient {
     /**
      * Create and configure the HTTP client.
      */
-    private _createClient(config: Config): AxiosInstance | null {
+    private _createClient(config: Config): Axios | null {
         const endpoint = (config.otlpEndpoint || "").trim();
         if (!endpoint) {
             // Debug only: init already shows one MISSING_ENDPOINT_NOTICE covering API calls.
@@ -47,7 +47,7 @@ export class SimulationHttpClient {
         this.timeoutMs = timeout;
 
         try {
-            const instance = axios.create({
+            const instance = createPrivateAxios({
                 baseURL,
                 headers,
                 timeout,
@@ -96,7 +96,7 @@ export class SimulationHttpClient {
      * Build request headers from configuration.
      */
     private _buildHeaders(config: Config): Record<string, string> {
-        const headers: Record<string, string> = { ...config.headers };
+        const headers: Record<string, string> = { ...config.headers, "Content-Type": "application/json" };
         if (config.apiKey) {
             headers["x-api-key"] = config.apiKey;
         }

@@ -167,14 +167,18 @@ function trustedNetraHost(): string | undefined {
   }
 }
 
-/** The host without the brackets of an IPv6 address. */
+/** Lower case, without the brackets of an IPv6 address or the final dot of a full name (`localhost.`). */
+function cleanHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
 function hostOf(url: URL): string {
-  return url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return cleanHost(url.hostname);
 }
 
 /** Bring an IPv6 address to the spelling `new URL()` gives it; leave other hosts as they are. */
 function normalizeHost(entry: string): string {
-  const host = entry.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = cleanHost(entry.trim());
   return isIP(host) === 6 && !host.includes("%") ? hostOf(new URL(`http://[${host}]`)) : host;
 }
 
@@ -190,6 +194,15 @@ function isListedHost(host: string): boolean {
 /** True for hosts that may use http and a private address: the Netra host and the listed ones. */
 function isTrustedHost(host: string): boolean {
   return host === trustedNetraHost() || isListedHost(host);
+}
+
+/**
+ * A refusal. The message goes to Netra with the failed item, so it never names
+ * an IP address of the app's network. The local log does.
+ */
+function refuse(message: string, detail: string): Error {
+  NetraLogger.notice("error", `netra.simulation: refused a download: ${detail}`);
+  return new Error(`${message}; ${HOW_TO_ALLOW}`);
 }
 
 const HOW_TO_ALLOW = "add the host to NETRA_SIMULATION_ALLOWED_FILE_HOSTS to allow it";
@@ -211,27 +224,46 @@ export function checkDownloadUrl(raw: string): URL {
   const host = hostOf(url);
   const trusted = isTrustedHost(host);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && trusted)) {
-    throw new Error(`download URL must use https (got ${url.protocol}//${host}); ${HOW_TO_ALLOW}`);
+    throw refuse("download URL must use https", `${url.protocol}//${host} is not https`);
   }
   if (!trusted && (host === "localhost" || host.endsWith(".localhost") || isPrivateAddress(host))) {
-    throw new Error(`download URL points to a private or local address (${host}); ${HOW_TO_ALLOW}`);
+    throw refuse("download URL points to a private or local address", `${host} is a private or local address`);
   }
   return url;
 }
 
 function privateAddressError(host: string, address: string): Error {
-  return new Error(`download URL host ${host} resolves to a private address (${address}); ${HOW_TO_ALLOW}`);
+  return refuse(
+    `download URL host ${host} resolves to a private address`,
+    `${host} resolves to the private address ${address}`,
+  );
 }
 
+/** Local DNS doesn't know the name, or can't be reached. */
+const UNRESOLVED_CODES = new Set(["ENOTFOUND", "EAI_AGAIN"]);
+
 /**
- * Full check before downloading: scheme, literal host, and every address the
- * hostname resolves to.
+ * Full check of the first URL and of every redirect target: scheme, literal
+ * host, and every address the hostname resolves to.
+ *
+ * A name that local DNS can't resolve passes, because behind an HTTP proxy the
+ * proxy resolves it. Without a proxy for this URL nothing is sent: the agents
+ * resolve the name again, and either fail as well or check the address.
+ *
+ * Limit: when a proxy resolves a name to another address than local DNS does,
+ * the SDK can't see it. The proxy's own rules must cover that.
  */
 export async function assertSafeDownloadUrl(raw: string): Promise<URL> {
   const url = checkDownloadUrl(raw);
   const host = hostOf(url);
   if (isTrustedHost(host) || isIP(host)) return url;
-  const addresses = await dns.promises.lookup(host, { all: true });
+  let addresses: LookupAddress[];
+  try {
+    addresses = await dns.promises.lookup(host, { all: true });
+  } catch (error) {
+    if (UNRESOLVED_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return url;
+    throw error;
+  }
   const blocked = addresses.find((a) => isPrivateAddress(a.address));
   if (blocked) throw privateAddressError(host, blocked.address);
   return url;
@@ -247,9 +279,8 @@ type LookupCallback = (
  * HTTP agents for one download whose DNS lookup refuses private addresses for
  * the download's own hosts (the first URL and each redirect target, added with
  * `addTarget`). The check runs on the addresses the socket actually connects
- * to, so a redirect to a hostname that resolves to a private address, or a
- * DNS answer that changes between a check and the connection (rebinding), is
- * refused. Other hosts, such as an HTTP proxy from the environment, resolve
+ * to, so a DNS answer that changes between the check and the connection
+ * (rebinding) is refused. Other hosts, such as an HTTP proxy from the environment, resolve
  * normally. IP literals never reach `lookup`; `checkDownloadUrl` covers them.
  */
 export class DownloadAgents {
@@ -257,8 +288,7 @@ export class DownloadAgents {
   readonly httpsAgent: https.Agent;
   private readonly targets = new Set<string>();
 
-  constructor(url: URL) {
-    this.addTarget(url);
+  constructor() {
     const lookup = this.lookup.bind(this) as any;
     this.httpAgent = new http.Agent({ lookup });
     this.httpsAgent = new https.Agent({ lookup });
@@ -274,7 +304,7 @@ export class DownloadAgents {
   }
 
   private lookup(hostname: string, options: dns.LookupOptions, callback: LookupCallback): void {
-    const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const host = cleanHost(hostname);
     dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
       if (err) return callback(err, []);
       if (this.targets.has(host) && !isTrustedHost(host)) {

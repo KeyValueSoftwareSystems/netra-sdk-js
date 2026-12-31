@@ -84,6 +84,31 @@ export async function serveHttpsUpgrade(status: number) {
   return { ...address, connections };
 }
 
+/**
+ * A forward proxy. `seen` lists the plain requests (`GET http://host/path`) and
+ * the tunnels asked for (`CONNECT host:443`). Tunnels are refused with a 502.
+ */
+export async function serveProxy(handler: (url: string, res: http.ServerResponse) => void = (_url, res) => res.end()) {
+  const seen: string[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    req.resume().on("end", () => handler(req.url ?? "", res));
+  });
+  server.on("connect", (req, socket) => {
+    seen.push(`CONNECT ${req.url}`);
+    socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+  });
+  const address = await listen(server);
+  closers.push(
+    () =>
+      new Promise((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  return { ...address, seen };
+}
+
 export function sendJson(res: http.ServerResponse, data: unknown, status = 200): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ success: status < 400, data }));
