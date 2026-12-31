@@ -26,15 +26,26 @@ export interface BaggagePolicy {
   trustInbound: boolean;
 }
 
-let policy: BaggagePolicy = { propagateHosts: [], trustInbound: false };
-let inboundIdentityNoticeLogged = false;
+interface BaggagePolicyState {
+  policy: BaggagePolicy;
+  inboundIdentityNoticeLogged: boolean;
+}
+
+// Global, because the ES module and CommonJS copies of the SDK can both be loaded: the first one's
+// propagator is installed, and `Netra.init()` may run in the other.
+const POLICY_STATE_KEY = Symbol.for("netra.baggage_policy");
+const globalState = globalThis as { [POLICY_STATE_KEY]?: BaggagePolicyState };
+const state: BaggagePolicyState = (globalState[POLICY_STATE_KEY] ??= {
+  policy: { propagateHosts: [], trustInbound: false },
+  inboundIdentityNoticeLogged: false,
+});
 
 export function configureBaggagePolicy(next: Partial<BaggagePolicy>): void {
-  policy = {
+  state.policy = {
     propagateHosts: (next.propagateHosts ?? []).map((h) => h.toLowerCase()).filter(Boolean),
     trustInbound: next.trustInbound === true,
   };
-  inboundIdentityNoticeLogged = false;
+  state.inboundIdentityNoticeLogged = false;
 }
 
 function isReservedKey(key: string): boolean {
@@ -89,27 +100,26 @@ function destinationHost(ctx: Context): string | undefined {
   if (span?.kind !== SpanKind.CLIENT && span?.kind !== SpanKind.PRODUCER) return undefined;
   const attrs = span.attributes as Record<string, unknown> | undefined;
   if (!attrs) return undefined;
-  const fromUrl = hostnameOf(attrs["url.full"]) ?? hostnameOf(attrs["http.url"]);
-  if (fromUrl) return fromUrl;
+  // The host the socket connects to. The URL can name another one, so it is only for spans without these.
   for (const key of ["server.address", "net.peer.name"]) {
     const host = attrs[key];
     if (typeof host === "string" && host) return host;
   }
-  return undefined;
+  return hostnameOf(attrs["url.full"]) ?? hostnameOf(attrs["http.url"]);
 }
 
 export function isBaggageHostAllowed(host: string | undefined): boolean {
-  if (!host || policy.propagateHosts.length === 0) return false;
+  if (!host || state.policy.propagateHosts.length === 0) return false;
   const normalizedHost = host.toLowerCase().replace(/\.+$/, "");
   if (!normalizedHost) return false;
-  return policy.propagateHosts.some(
+  return state.policy.propagateHosts.some(
     (entry) => normalizedHost === entry || normalizedHost.endsWith(`.${entry}`),
   );
 }
 
 function logInboundIdentityIgnored(keys: string[]): void {
-  if (inboundIdentityNoticeLogged) return;
-  inboundIdentityNoticeLogged = true;
+  if (state.inboundIdentityNoticeLogged) return;
+  state.inboundIdentityNoticeLogged = true;
   // The caller chooses the text of custom keys, so it could forge log lines with them.
   const names = new Set(keys.map((key) => (isSessionKey(key) ? key : `${CUSTOM_BAGGAGE_PREFIX}*`)));
   NetraLogger.notice(
@@ -162,7 +172,7 @@ export class NetraBaggagePropagator implements TextMapPropagator {
     const session: Partial<Record<SessionKey, string>> = {};
     let baggage = inbound;
 
-    if (callerKeys.length > 0 && !policy.trustInbound) {
+    if (callerKeys.length > 0 && !state.policy.trustInbound) {
       logInboundIdentityIgnored(callerKeys);
       baggage = baggage.removeEntries(...callerKeys);
     } else if (callerKeys.length > 0) {

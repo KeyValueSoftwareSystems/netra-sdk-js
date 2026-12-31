@@ -1,6 +1,6 @@
-/** Apps that set up OpenTelemetry before Netra. Separate processes, because both are registered once per process. */
+/** Apps that set up OpenTelemetry, or load another copy of the SDK, before Netra. Separate processes, because both are registered once per process. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -22,11 +22,11 @@ function bundle(name: string): string {
   return outfile;
 }
 
-function run(file: string, ...args: string[]) {
+function run(file: string, args: string[] = [], env: Record<string, string> = {}) {
   const { stdout, stderr, status } = spawnSync(process.execPath, [file, ...args], {
     encoding: "utf8",
     timeout: 60_000,
-    env: { PATH: process.env.PATH, NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9" },
+    env: { PATH: process.env.PATH, NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9", ...env },
   });
   expect(status, stderr).toBe(0);
   return { stdout, stderr };
@@ -63,7 +63,7 @@ describe("a propagator registered before Netra is loaded", () => {
 
 describe("an exporter added before Netra.init()", () => {
   const WARNING = "may still receive content";
-  const warnings = (args: string[]) => run(bundle("existing-exporter"), ...args).stderr.split(WARNING).length - 1;
+  const warnings = (args: string[]) => run(bundle("existing-exporter"), args).stderr.split(WARNING).length - 1;
 
   // AC-20
   it("gives one warning with traceContent: false", () => {
@@ -76,5 +76,34 @@ describe("an exporter added before Netra.init()", () => {
     ["when the app added no exporter", ["false", "no-exporter"]],
   ])("gives no warning %s", (_label, args) => {
     expect(warnings(args)).toBe(0);
+  }, 90_000);
+});
+
+describe("a CommonJS copy of the SDK loaded before the app initializes the ES module copy", () => {
+  const NOTICE = "A calling service sent a user";
+  let built: string;
+
+  beforeAll(() => {
+    built = join(outDir, "sdk");
+    execFileSync(join(process.cwd(), "node_modules", ".bin", "tsup"), ["--no-dts", "--no-clean", "--out-dir", built, "--silent"]);
+    writeFileSync(join(built, "package.json"), '{"type":"module"}');
+  }, 60_000);
+
+  function runBothCopies(env: Record<string, string>) {
+    const { stdout, stderr } = run(bundle("two-copies"), [built], env);
+    return { ...JSON.parse(stdout.split("RESULT ")[1]), notices: stderr.split(NOTICE).length - 1 };
+  }
+
+  it("uses the sharing settings of the copy that was initialized", () => {
+    const result = runBothCopies({ NETRA_PROPAGATE_BAGGAGE_HOSTS: "localhost", NETRA_TRUST_INBOUND_BAGGAGE: "true" });
+    expect(result).toEqual({
+      recorded: ["bob", "bob"],
+      sent: ["user_id=bob,tenant_id=acme", "user_id=bob,tenant_id=acme"],
+      notices: 0,
+    });
+  }, 90_000);
+
+  it("shares nothing by default and says so once", () => {
+    expect(runBothCopies({})).toEqual({ recorded: [null, null], sent: [null, null], notices: 1 });
   }, 90_000);
 });

@@ -219,7 +219,7 @@ By default, the user, session and tenant are recorded only in the service that s
 
 | Variable | Set it on | What it does |
 |---|---|---|
-| `NETRA_PROPAGATE_BAGGAGE_HOSTS` | the service making the call | Comma-separated hosts that should receive the user, session and tenant, for example `orders.internal,corp.net`. Subdomains are included. Covers calls made with `http`, `https` and `fetch`, and needs the HTTP instrument enabled with `@opentelemetry/instrumentation-http` installed (plus `@opentelemetry/instrumentation-undici` for `fetch`). |
+| `NETRA_PROPAGATE_BAGGAGE_HOSTS` | the service making the call | Comma-separated hosts that should receive the user, session and tenant, for example `orders.internal,corp.net`. Use host names only, without a scheme or port. Subdomains are included. Covers calls made with `http`, `https` and `fetch`, and needs the HTTP instrument enabled with `@opentelemetry/instrumentation-http` installed (plus `@opentelemetry/instrumentation-undici` for `fetch`). |
 | `NETRA_TRUST_INBOUND_BAGGAGE=true` | the service receiving the call | Records requests under the user, session and tenant sent by the calling service. Only turn this on for internal services that the public can't call directly. |
 
 Set both, or the session breaks at the second service. Values that the receiving service sets itself win over the caller's. The Python SDK uses the same variables, so Python and TypeScript services can share a session.

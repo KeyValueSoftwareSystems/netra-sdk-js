@@ -2,6 +2,7 @@
  * Configuration management for Netra SDK
  */
 
+import { isIPv6 } from "node:net";
 import { NetraLogger } from "./netraLogger";
 import { SDK_VERSION } from "./version";
 
@@ -305,10 +306,20 @@ export class Config {
   }
 
   private _getPropagateBaggageHosts(): string[] {
-    return (process.env.NETRA_PROPAGATE_BAGGAGE_HOSTS ?? "")
+    const hosts = (process.env.NETRA_PROPAGATE_BAGGAGE_HOSTS ?? "")
       .split(",")
       .map((host) => host.trim().toLowerCase().replace(/^\.+|\.+$/g, ""))
       .filter(Boolean);
+    const neverMatches = (host: string) => /[:/*@]/.test(host) && !isIPv6(host.replace(/^\[|\]$/g, ""));
+    if (hosts.some(neverMatches)) {
+      // The entries are not printed: a URL can hold a password.
+      NetraLogger.notice(
+        "warn",
+        "NETRA_PROPAGATE_BAGGAGE_HOSTS has an entry with a scheme, port, path or wildcard, which never matches, so the user, session and tenant are not sent there. " +
+          "Fix: use host names only, for example orders.internal instead of https://orders.internal:8080. Subdomains are included, so use corp.net instead of *.corp.net.",
+      );
+    }
+    return hosts;
   }
 
   private _getBoolConfig(

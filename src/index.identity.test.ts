@@ -507,6 +507,25 @@ describe("identity sent to other services", () => {
     expect(receiver.headers.map(entries)).toEqual([FULL, ["region=eu"], FULL, ["region=eu"]]);
   });
 
+  // The span's URL can name another host than the one the socket connects to.
+  it("goes by the host it connects to, not the one in the recorded URL", async () => {
+    configureBaggagePolicy({ propagateHosts: ["corp.net", "localhost"] });
+    const receiver = await startReceiver();
+    apps.push(receiver);
+    const { port } = receiver;
+    await asAlice(async () => {
+      await fetch(`http://127.0.0.1:${port}//corp.net/x`);
+      await fetch(`http://127.0.0.1:${port}/\\corp.net/x`);
+      await send(http, { hostname: "other.test", host: "corp.net", port });
+      // Node takes an IPv6 address in `host`; the instrumentation reads this one as "localhost".
+      await send(http, { host: "::ffff:127.0.0.1", port, lookup: undefined });
+      await fetch(`http://localhost:${port}//other.test/x`);
+      await send(http, { hostname: "corp.net", host: "other.test", port });
+    });
+    const none = ["region=eu"];
+    expect(receiver.headers.map(entries)).toEqual([none, none, none, none, FULL, FULL]);
+  });
+
   it("reaches only listed hosts, over https", async () => {
     configureBaggagePolicy({ propagateHosts: ["corp.net"] });
     const headers: http.IncomingHttpHeaders[] = [];
