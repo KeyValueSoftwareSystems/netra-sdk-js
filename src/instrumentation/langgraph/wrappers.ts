@@ -21,6 +21,7 @@ import { NetraLogger } from "../../netraLogger";
 import { wrapAsyncIterable } from "../../utils/response-handler";
 import {
   setResponseAttributes as setBaseResponseAttributes,
+  isTraceContentEnabled,
   shouldSuppressInstrumentation,
 } from "../utils";
 
@@ -328,6 +329,8 @@ function createCallbackHandlerClass(
         NetraLogger.debug(`NetraLanggraph handleToolStart: runId=${runId} parentRunId=${effectiveParentRunId} tool=${toolName}`);
       }
       this.addNodeAttributes(runId, {
+        // LangChain passes the tool's name as runName. Never taken from the input, which is user content.
+        toolName: runName || "custom",
         input: parsedInput,
         metadata,
         tags,
@@ -344,7 +347,7 @@ function createCallbackHandlerClass(
       const attributes = this.nodeAttributes.get(runId);
       if (!attributes) return;
 
-      const toolName = attributes?.input?.name ?? "custom";
+      const { toolName } = attributes;
       const { input, metadata } = attributes;
 
       const effectiveParentRunId =
@@ -370,7 +373,7 @@ function createCallbackHandlerClass(
       const attributes = this.nodeAttributes.get(runId);
       if (!attributes) return;
 
-      const toolName = attributes?.input?.name ?? "custom";
+      const { toolName } = attributes;
       const effectiveParentRunId =
         parentRunId ??
         attributes.parentRunId ??
@@ -519,16 +522,17 @@ export class LanggraphWrapper {
 
     // Return LangGraph's own stream so chunks, getReader(), cancel() and
     // pipeTo() are untouched; only iteration is observed.
+    const traceContent = isTraceContentEnabled();
     let output: Record<string, any> = {};
     return wrapAsyncIterable(stream, {
       withContext: (fn) => context.with(ctxWithFlag, fn),
       onChunk: (chunk) => {
-        output = { ...output, ...(chunk ?? {}) };
+        if (traceContent) output = { ...output, ...(chunk ?? {}) };
       },
       onError: (error) => span.recordException(error as Error),
       finalize: (status) => {
         try {
-          if (status === "ok") {
+          if (status === "ok" && traceContent) {
             setGraphOutputAttributes(span, output);
           }
         } finally {

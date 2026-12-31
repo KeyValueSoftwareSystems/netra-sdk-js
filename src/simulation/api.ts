@@ -2,9 +2,11 @@
  * Public API for running multi-turn conversation simulations.
  */
 
-import pLimit from "p-limit";
+import { context as otelContext } from "@opentelemetry/api";
+import { createLimit } from "../utils/concurrency-limit";
 import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
+import { contextWithSessionScope } from "../processors/session-span-processor";
 import { registerExitTask } from "../shutdown-registry";
 import { SpanWrapper } from "../span-wrapper";
 import { SimulationHttpClient } from "./client";
@@ -156,9 +158,16 @@ export class Simulation {
             const simulationItems: SimulationItem[] = [];
             const failedItems: ConversationResult[] = [];
 
-            const limit = pLimit(Math.min(5, maxConcurrency));
+            const limit = createLimit(Math.min(5, maxConcurrency));
+            // Conversations run in parallel, so each gets its own session scope,
+            // shared by its before hooks, turns and after hooks.
+            const sessionContexts = new Map(
+                items.map((item) => [item.runItemId, contextWithSessionScope(otelContext.active())]),
+            );
+            const inItemScope = <T>(runItemId: string, fn: () => Promise<T>): Promise<T> =>
+                otelContext.with(sessionContexts.get(runItemId) ?? contextWithSessionScope(otelContext.active()), fn);
             const setupPromises = items.map((item) =>
-                limit(async () => {
+                limit(() => inItemScope(item.runItemId, async () => {
                     const { runItemId, datasetItemId } = item;
                     const hasBeforeHook = hooks?.before && datasetItemId in hooks.before;
                     const hasBeforeEachHook = !!hooks?.beforeEach;
@@ -206,7 +215,7 @@ export class Simulation {
                     }
 
                     simulationItems.push(simItem);
-                }),
+                })),
             );
 
             await Promise.all(setupPromises);
@@ -243,6 +252,7 @@ export class Simulation {
                     sharedContext,
                     setupContexts,
                     failedItems,
+                    inItemScope,
                 );
 
                 const elapsedTime = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -272,6 +282,7 @@ export class Simulation {
         sharedContext: Record<string, any> | null,
         setupContexts: Map<string, Record<string, any> | null>,
         setupFailedItems: ConversationResult[],
+        inItemScope: <T>(runItemId: string, fn: () => Promise<T>) => Promise<T>,
     ): Promise<SimulationResult> {
         const results: SimulationResult = {
             success: true,
@@ -281,17 +292,13 @@ export class Simulation {
         };
 
         let processedCount = 0;
-        const limit = pLimit(Math.min(5, maxConcurrency));
+        const limit = createLimit(Math.min(5, maxConcurrency));
 
         const promises = runItems.map((runItem) =>
             limit(async () => {
                 const setupContext = setupContexts.get(runItem.runItemId) ?? null;
-                const result = await this._executeConversation(
-                    runId,
-                    runItem,
-                    task,
-                    hooks,
-                    setupContext,
+                const result = await inItemScope(runItem.runItemId, () =>
+                    this._executeConversation(runId, runItem, task, hooks, setupContext),
                 );
 
                 if (result.success) {
@@ -361,7 +368,7 @@ export class Simulation {
         if (runItemIds.length === 0) {
             return;
         }
-        const limit = pLimit(Math.min(5, maxConcurrency));
+        const limit = createLimit(Math.min(5, maxConcurrency));
         await Promise.all(
             runItemIds.map((runItemId) =>
                 limit(() => this._client.reportFailure(runId, runItemId, error, status)),

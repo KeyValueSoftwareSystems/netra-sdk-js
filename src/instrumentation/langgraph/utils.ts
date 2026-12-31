@@ -172,6 +172,7 @@ function mapLlmAttributes(
 }
 
 function setLlmPrompts(span: Span, prompts: string[]): void {
+  if (!isTraceContentEnabled()) return;
   const seperator = ":";
   const roleMap: Record<string, string> = { human: "user" };
 

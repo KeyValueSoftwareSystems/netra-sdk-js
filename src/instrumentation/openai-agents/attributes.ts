@@ -23,6 +23,7 @@ import { NetraLogger } from "../../netraLogger";
 import { safeStringify } from "../../utils/serialization";
 import { toolCallEntries, toolCallEntry, toolResultEntry } from "../message-builder";
 import {
+  isTraceContentEnabled,
   setCacheWriteTtlAttributes,
   TracedMessage,
   writeCompletionAttributes,
@@ -153,6 +154,7 @@ function setGenerationAttributes(span: OTelSpan, data: SpanData, systemName: str
     }
   }
 
+  if (!isTraceContentEnabled()) return;
   if (data.input !== undefined) {
     writePromptAttributes(span, buildAgentInputMessages(data.input));
   }
@@ -177,18 +179,19 @@ function setResponseAttributes(span: OTelSpan, agentSpan: AgentSpan, systemName:
     );
   }
 
-  const instructions = extractInstructions(data._response);
+  const traceContent = isTraceContentEnabled();
+  const instructions = traceContent ? extractInstructions(data._response) : undefined;
   const promptMessages: TracedMessage[] = instructions
     ? [{ role: "system", content: instructions }]
     : [];
-  if (data._input !== undefined) {
+  if (traceContent && data._input !== undefined) {
     promptMessages.push(...buildAgentInputMessages(data._input));
   }
   writePromptAttributes(span, promptMessages);
 
   if (data._response) {
     setResponseObjectAttributes(span, data._response);
-    writeCompletionAttributes(span, buildAgentOutputMessages(data._response));
+    if (traceContent) writeCompletionAttributes(span, buildAgentOutputMessages(data._response));
   }
 
   const resp = data._response as Record<string, unknown> | undefined;
@@ -201,6 +204,7 @@ function setFunctionAttributes(span: OTelSpan, data: SpanData): void {
   if (data.name) {
     span.setAttribute(GEN_AI_TOOL_NAME, data.name);
   }
+  if (!isTraceContentEnabled()) return;
   if (data.mcp_data) {
     span.setAttribute(NETRA_MCP_DATA, data.mcp_data);
   }
@@ -241,7 +245,7 @@ function setCustomAttributes(span: OTelSpan, data: SpanData): void {
   if (data.name) {
     span.setAttribute(NETRA_SPAN_NAME, data.name);
   }
-  if (data.data !== undefined) {
+  if (data.data !== undefined && isTraceContentEnabled()) {
     span.setAttribute(NETRA_CUSTOM_DATA, safeStringify(data.data));
   }
 }

@@ -8,6 +8,7 @@ import {
 } from "@opentelemetry/api";
 import { SpanType } from "../../types";
 import { SpanAttributes } from "../span-attributes";
+import { isTraceContentEnabled } from "../utils";
 import { safeStringify } from "../../utils/serialization";
 import {
   DEFAULT_LLM_SYSTEM,
@@ -229,7 +230,8 @@ export class NetraAgentsTracingProcessor implements TracingProcessor {
 
     if (agentSpan.error) {
       const MAX_ERROR_DATA_LEN = 4096;
-      const errorMsg = agentSpan.error.data
+      // error.data can hold the tool's input or output.
+      const errorMsg = agentSpan.error.data && isTraceContentEnabled()
         ? `${agentSpan.error.message}: ${safeStringify(agentSpan.error.data, { maxLength: MAX_ERROR_DATA_LEN })}`
         : agentSpan.error.message;
       span.setStatus({ code: SpanStatusCode.ERROR, message: errorMsg });

@@ -2,6 +2,7 @@
  * Configuration management for Netra SDK
  */
 
+import { isIPv6 } from "node:net";
 import { NetraLogger } from "./netraLogger";
 import { SDK_VERSION } from "./version";
 
@@ -174,6 +175,8 @@ export class Config {
   environment: string;
   resourceAttributes: Record<string, any>;
   blockedSpans?: string[];
+  propagateBaggageHosts: string[];
+  trustInboundBaggage: boolean;
 
   constructor(config: NetraConfig = {}) {
     this.appName = this._getAppName(config.appName);
@@ -205,6 +208,12 @@ export class Config {
       config.resourceAttributes,
     );
     this.blockedSpans = config.blockedSpans;
+    this.propagateBaggageHosts = this._getPropagateBaggageHosts();
+    this.trustInboundBaggage = this._getBoolConfig(
+      undefined,
+      "NETRA_TRUST_INBOUND_BAGGAGE",
+      false,
+    );
 
     this._validateApiKey();
     this._setupAuthentication();
@@ -294,6 +303,23 @@ export class Config {
     if (!this.headers[authKey]) {
       this.headers[authKey] = authValue;
     }
+  }
+
+  private _getPropagateBaggageHosts(): string[] {
+    const hosts = (process.env.NETRA_PROPAGATE_BAGGAGE_HOSTS ?? "")
+      .split(",")
+      .map((host) => host.trim().toLowerCase().replace(/^\.+|\.+$/g, ""))
+      .filter(Boolean);
+    const neverMatches = (host: string) => /[:/*@]/.test(host) && !isIPv6(host.replace(/^\[|\]$/g, ""));
+    if (hosts.some(neverMatches)) {
+      // The entries are not printed: a URL can hold a password.
+      NetraLogger.notice(
+        "warn",
+        "NETRA_PROPAGATE_BAGGAGE_HOSTS has an entry with a scheme, port, path or wildcard, which never matches, so the user, session and tenant are not sent there. " +
+          "Fix: use host names only, for example orders.internal instead of https://orders.internal:8080. Subdomains are included, so use corp.net instead of *.corp.net.",
+      );
+    }
+    return hosts;
   }
 
   private _getBoolConfig(

@@ -404,7 +404,107 @@ export function writeCompletionAttributes(
   span.setAttribute("output", buildMessages(messages));
 }
 
+// Tool definition sanitizing (JS-SEC-005)
+
+// Matched as suffixes of the key, lowercased with - and _ removed.
+const SECRET_KEY_SUFFIXES = [
+  "headers",
+  "authorization",
+  "cookie",
+  "bearer",
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "apikey",
+  "accesskey",
+  "secretkey",
+  "privatekey",
+  "apikeys",
+  "accesskeys",
+  "secretkeys",
+  "privatekeys",
+  "credential",
+  "credentials",
+  "secrets",
+  "passwords",
+];
+// `max_tokens`, `maxTokens` and `MAX_TOKENS`, but not `minio_tokens`.
+const TOKEN_LIMIT_KEY = /^(max|min|MAX|MIN)([-_]|(?=[A-Z]))/;
+// Only the origin of these is kept: path and query often carry secrets.
+const URL_KEY_SUFFIXES = ["url", "uri", "endpoint"];
+export const REDACTED = "[REDACTED]";
+
+function normalizeKey(key: string): string {
+  return key.toLowerCase().replace(/[-_]/g, "");
+}
+
+function isSecretToolKey(key: string, value: unknown): boolean {
+  const k = normalizeKey(key);
+  // A plural is a list of credentials or a count, such as `max_tokens` and `budget_tokens`.
+  if (k.endsWith("tokens")) return typeof value !== "number" && !TOKEN_LIMIT_KEY.test(key);
+  return SECRET_KEY_SUFFIXES.some((suffix) => k.endsWith(suffix));
+}
+
+function isUrlToolKey(key: string): boolean {
+  const k = normalizeKey(key);
+  return URL_KEY_SUFFIXES.some((suffix) => k.endsWith(suffix));
+}
+
+function urlOrigin(value: string): string {
+  try {
+    const origin = new URL(value).origin;
+    return origin && origin !== "null" ? origin : REDACTED;
+  } catch {
+    return REDACTED;
+  }
+}
+
+// Children of these schema keys are named by argument or type names, not secrets.
+const SCHEMA_NAME_KEYS = new Set(["properties", "$defs", "definitions"]);
+
+function redactSecrets(
+  value: unknown,
+  depth = 0,
+  path = new WeakSet<object>(),
+  keysAreSchemaNames = false,
+): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const obj = value as object;
+  if (depth > 20 || path.has(obj)) return REDACTED;
+  path.add(obj);
+  try {
+    if (Array.isArray(obj)) return obj.map((v) => redactSecrets(v, depth + 1, path));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (keysAreSchemaNames && v !== null && typeof v === "object") {
+        out[k] = redactSecrets(v, depth + 1, path);
+      } else if (isSecretToolKey(k, v) && v !== undefined && v !== null) {
+        out[k] = REDACTED;
+      } else if (isUrlToolKey(k) && typeof v === "string") {
+        out[k] = urlOrigin(v);
+      } else {
+        out[k] = redactSecrets(v, depth + 1, path, SCHEMA_NAME_KEYS.has(k));
+      }
+    }
+    return out;
+  } finally {
+    path.delete(obj);
+  }
+}
+
+/** Returns a copy of a tool definition, or part of one, with its credentials replaced with "[REDACTED]". */
+export function redactToolSecrets(definition: unknown): unknown {
+  return redactSecrets(definition);
+}
+
+/** Returns a copy of a tool list that is safe to record, whether or not content tracing is on. */
+export function sanitizeToolsForTrace(tools: unknown[]): unknown[] {
+  return tools.map(redactToolSecrets);
+}
+
 // Request Attributes
+
 export function setRequestAttributes(
   span: Span,
   kwargs: Record<string, unknown>,
@@ -424,9 +524,9 @@ export function setRequestAttributes(
   // Standard model parameters
   setModelParams(span, kwargs);
 
-  // Tool definitions
+  // Tool definitions — recorded with content tracing off too; credentials always redacted (JS-SEC-005)
   if (Array.isArray(kwargs.tools)) {
-    span.setAttribute("tools", safeStringify(kwargs.tools));
+    span.setAttribute("tools", safeStringify(sanitizeToolsForTrace(kwargs.tools)));
   }
 
   // Reasoning config

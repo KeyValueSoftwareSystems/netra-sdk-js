@@ -22,7 +22,7 @@ let provider: BasicTracerProvider;
 beforeEach(() => {
   exporter = new InMemorySpanExporter();
   provider = new BasicTracerProvider({
-    spanProcessors: [new SpanIOProcessor(), new SimpleSpanProcessor(exporter)],
+    spanProcessors: [new SpanIOProcessor(true), new SimpleSpanProcessor(exporter)],
   });
 });
 
@@ -177,7 +177,7 @@ describe("SpanIOProcessor indexed gen_ai keys", () => {
         ends++;
       },
     };
-    new SpanIOProcessor().onStart(span as unknown as Span, ROOT_CONTEXT);
+    new SpanIOProcessor(true).onStart(span as unknown as Span, ROOT_CONTEXT);
     span.setAttribute("gen_ai.prompt.0.role", "user");
     span.setAttribute("gen_ai.prompt.0.content", "Hi");
     span.setAttribute("gen_ai.completion.0.role", "assistant");

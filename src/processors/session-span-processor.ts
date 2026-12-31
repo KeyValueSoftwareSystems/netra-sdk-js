@@ -1,14 +1,4 @@
-/**
- * Session Span Processor
- *
- * OpenTelemetry span processor that automatically adds session attributes to spans.
- * This includes session_id, user_id, tenant_id from OpenTelemetry baggage, and entity context
- * (workflow, task, agent names) from SessionManager.
- *
- * Uses OpenTelemetry's baggage API for automatic context propagation across async boundaries.
- */
-
-import { context, Context, propagation, Span } from "@opentelemetry/api";
+import { context, Context, createContextKey, propagation, Span } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
@@ -48,83 +38,110 @@ function getContextManager(): any {
 }
 
 /**
- * Binds newContext as the active context for the current async resource,
- * equivalent to Python's otel_context.attach(ctx).
+ * Binds newContext as the active context for the current async resource.
  */
-function safeEnterWith(newContext: Context): void {
+function safeEnterWith(newContext: Context): boolean {
   const contextManager = getContextManager();
 
   if (!contextManager) {
-    return;
+    return false;
   }
 
   // AsyncLocalStorageContextManager v2.x has no direct enterWith — go through _asyncLocalStorage
   if (typeof contextManager._asyncLocalStorage?.enterWith === 'function') {
     contextManager._asyncLocalStorage.enterWith(newContext);
-    return;
+    return true;
   }
 
   // Future-proof: some managers may expose enterWith directly
   if (typeof contextManager.enterWith === 'function') {
     contextManager.enterWith(newContext);
-    return;
+    return true;
   }
 
-  NetraLogger.warn("SessionSpanProcessor: enterWith not available on context manager; baggage will not propagate.");
+  NetraLogger.warn("SessionSpanProcessor: enterWith not available on context manager; session values will not be applied.");
+  return false;
+}
+
+export type SessionKey = "session_id" | "user_id" | "tenant_id";
+export const CUSTOM_KEYS_BAGGAGE_KEY = "custom_keys";
+export const CUSTOM_BAGGAGE_PREFIX = "custom.";
+export type SessionValues = Readonly<Partial<Record<SessionKey, string>>>;
+
+/** Shared by all code of one request, `withSession` call or test item: a setter anywhere in it changes `values`. */
+interface SessionScope {
+  values: SessionValues;
+}
+
+// Not baggage: only NetraBaggagePropagator moves identity on or off the wire, per its policy.
+const SESSION_SCOPE_CONTEXT_KEY = createContextKey("netra.session_scope");
+// Values set outside any scope. Immutable: a shared object here would let one job change another's identity.
+const UNSCOPED_SESSION_CONTEXT_KEY = createContextKey("netra.session");
+
+function getSessionScope(ctx: Context): SessionScope | undefined {
+  return ctx.getValue(SESSION_SCOPE_CONTEXT_KEY) as SessionScope | undefined;
+}
+
+export function getSessionValues(ctx: Context = context.active()): SessionValues {
+  return (
+    getSessionScope(ctx)?.values ??
+    (ctx.getValue(UNSCOPED_SESSION_CONTEXT_KEY) as SessionValues | undefined) ??
+    {}
+  );
 }
 
 /**
- * Persistent store for session values (session_id, user_id, tenant_id, etc.).
- *
- * OTel's context.with() / asyncLocalStorage.run() creates isolated scopes — enterWith()
- * inside a span's callback does not propagate to sibling spans started after it. This map
- * lives outside any async scope so values set anywhere (pre-init, inside a span, etc.)
- * are visible to all subsequent spans. OTel baggage from parentContext still takes
- * precedence in onStart to honour cross-process propagated values.
+ * Returns `ctx` with a new session scope that starts with the values `ctx` has.
+ * In `values`, a string replaces a value, `""` removes it and `undefined` keeps it.
  */
-const sessionValues = new Map<string, string>();
+export function contextWithSessionScope(ctx: Context, values: SessionValues = {}): Context {
+  const merged: Partial<Record<SessionKey, string>> = { ...getSessionValues(ctx) };
+  for (const [key, value] of Object.entries(values) as [SessionKey, string | undefined][]) {
+    if (value) merged[key] = value;
+    else if (value === "") delete merged[key];
+  }
+  const scope: SessionScope = { values: merged };
+  return ctx.setValue(SESSION_SCOPE_CONTEXT_KEY, scope);
+}
 
 /**
- * Set a session baggage value using OpenTelemetry's baggage API
- * This automatically propagates across async boundaries via AsyncLocalStorage
+ * Sets a value for the rest of the current scope. Outside a scope it uses
+ * enterWith, so only the current async flow and work started from it see it.
  */
-export function setSessionBaggage(key: string, value: string): void {
-  // Always persist in the module-level store — survives run() scope boundaries
-  sessionValues.set(key, value);
-
-  // Best-effort: also push into OTel baggage for cross-process propagation
+export function setSessionValue(key: SessionKey, value: string): boolean {
   try {
-    const currentBaggage = propagation.getBaggage(context.active()) || propagation.createBaggage();
-    const newBaggage = currentBaggage.setEntry(key, { value });
-    const newContext = propagation.setBaggage(context.active(), newBaggage);
-    safeEnterWith(newContext);
+    const ctx = context.active();
+    const scope = getSessionScope(ctx);
+    const values = { ...getSessionValues(ctx), [key]: value };
+    if (scope) {
+      scope.values = values;
+      return true;
+    }
+    return safeEnterWith(ctx.setValue(UNSCOPED_SESSION_CONTEXT_KEY, values));
   } catch (e) {
-    // non-fatal — sessionValues is the primary in-process store
+    NetraLogger.debug("SessionSpanProcessor: failed to set session value:", e);
+    return false;
+  }
+}
+
+export function getSessionValue(key: SessionKey): string | undefined {
+  try {
+    return getSessionValues()[key];
+  } catch {
+    return undefined;
   }
 }
 
 /**
- * Get a session baggage value — checks OTel baggage first, then the persistent store.
+ * Clear the session values of the current scope, or of the current async flow outside a scope.
  */
-export function getSessionBaggage(key: string): string | undefined {
+export function clearSessionValues(): void {
   try {
-    return propagation.getBaggage(context.active())?.getEntry(key)?.value ?? sessionValues.get(key);
+    const scope = getSessionScope(context.active());
+    if (scope) scope.values = {};
+    else safeEnterWith(context.active().deleteValue(UNSCOPED_SESSION_CONTEXT_KEY));
   } catch (e) {
-    return sessionValues.get(key);
-  }
-}
-
-/**
- * Clear all session baggage from the current context
- */
-export function clearSessionBaggage(): void {
-  sessionValues.clear();
-  try {
-    const emptyBaggage = propagation.createBaggage();
-    const newContext = propagation.setBaggage(context.active(), emptyBaggage);
-    safeEnterWith(newContext);
-  } catch (e) {
-    NetraLogger.warn("SessionSpanProcessor: Failed to clear baggage:", e);
+    NetraLogger.warn("SessionSpanProcessor: Failed to clear session values:", e);
   }
 }
 
@@ -145,30 +162,25 @@ export class SessionSpanProcessor implements SpanProcessor {
       span.setAttribute("library.version", Config.LIBRARY_VERSION);
       span.setAttribute("sdk.name", Config.SDK_NAME);
 
-      // Get baggage from the parent context (or current if not provided)
-      const ctxToUse = parentContext || context.active();
-      const baggage = propagation.getBaggage(ctxToUse);
+      const ctx = parentContext || context.active();
+      const session = getSessionValues(ctx);
 
-      // Add session context — OTel baggage (cross-process) takes precedence, then persistent store
-      const sessionId = baggage?.getEntry("session_id")?.value ?? sessionValues.get("session_id");
-      const userId = baggage?.getEntry("user_id")?.value ?? sessionValues.get("user_id");
-      const tenantId = baggage?.getEntry("tenant_id")?.value ?? sessionValues.get("tenant_id");
-
-      if (sessionId) {
-        span.setAttribute(`${Config.LIBRARY_NAME}.session_id`, sessionId);
+      if (session.session_id) {
+        span.setAttribute(`${Config.LIBRARY_NAME}.session_id`, session.session_id);
       }
-      if (userId) {
-        span.setAttribute(`${Config.LIBRARY_NAME}.user_id`, userId);
+      if (session.user_id) {
+        span.setAttribute(`${Config.LIBRARY_NAME}.user_id`, session.user_id);
       }
-      if (tenantId) {
-        span.setAttribute(`${Config.LIBRARY_NAME}.tenant_id`, tenantId);
+      if (session.tenant_id) {
+        span.setAttribute(`${Config.LIBRARY_NAME}.tenant_id`, session.tenant_id);
       }
 
-      // Add custom attributes from baggage
-      const customKeys = baggage?.getEntry("custom_keys")?.value;
+      const baggage = propagation.getBaggage(ctx);
+      const customKeys = baggage?.getEntry(CUSTOM_KEYS_BAGGAGE_KEY)?.value;
       if (customKeys) {
-        for (const key of customKeys.split(",")) {
-          const value = baggage?.getEntry(`custom.${key}`)?.value;
+        for (const rawKey of customKeys.split(",")) {
+          const key = rawKey.trim();
+          const value = key ? baggage?.getEntry(`${CUSTOM_BAGGAGE_PREFIX}${key}`)?.value : undefined;
           if (value) {
             span.setAttribute(`${Config.LIBRARY_NAME}.custom.${key}`, value);
           }
