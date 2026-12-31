@@ -16,11 +16,33 @@ function isHttpsUpgrade(from: URL, to: URL): boolean {
   return effectivePort(to) === "443" || effectivePort(to) === effectivePort(from);
 }
 
+/** `fetch` refuses a URL with credentials too, but its error prints them. */
+function assertNoCredentials(url: URL): void {
+  if (url.username || url.password) {
+    throw new Error("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
+  }
+}
+
+/**
+ * The URL of an API call. The errors leave the value out, because an endpoint
+ * can hold credentials.
+ */
+export function resolveApiUrl(path: string, baseUrl: string): URL {
+  let url: URL;
+  try {
+    url = new URL(path, baseUrl);
+  } catch {
+    throw new Error("the API URL is not valid; check NETRA_OTLP_ENDPOINT");
+  }
+  assertNoCredentials(url);
+  return url;
+}
+
 /**
  * Resolve the redirect target of an API call. Only the same origin, or https
  * on the same host, is allowed, so `x-api-key` never reaches another server.
  *
- * @throws Error naming the refused origin
+ * @throws Error naming the refused origin, or that the target has credentials
  */
 export function resolveApiRedirect(location: string, from: string | URL): URL {
   const current = new URL(from);
@@ -30,5 +52,6 @@ export function resolveApiRedirect(location: string, from: string | URL): URL {
       `refused a redirect from ${current.origin} to another origin (${target.protocol}//${target.host})`,
     );
   }
+  assertNoCredentials(target);
   return target;
 }

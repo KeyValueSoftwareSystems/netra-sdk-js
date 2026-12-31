@@ -149,8 +149,9 @@ function resolveLocation(location: string, from: URL): string {
 function _failureReason(error: unknown): string {
     if (axios.isAxiosError(error)) {
         if (error.response) return `HTTP ${error.response.status}`;
-        // axios' own codes start with ERR_, and their messages name no address.
-        if (error.code && !error.code.startsWith("ERR_")) return error.code;
+        // A Node error comes wrapped, as the cause. axios' own errors have no
+        // cause, and their messages name no address.
+        if (error.code && error.cause) return error.code;
     }
     return error instanceof Error ? error.message : String(error);
 }

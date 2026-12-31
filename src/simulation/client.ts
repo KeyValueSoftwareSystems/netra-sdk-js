@@ -3,7 +3,7 @@ import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
-import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect } from "../utils/redirects";
+import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect, resolveApiUrl } from "../utils/redirects";
 import { ConversationResponse, SimulationItem } from "./models";
 import { createPrivateAxios, MAX_TIMER_MS } from "./private-axios";
 import { parseFiles } from "./utils";
@@ -62,6 +62,7 @@ export class SimulationHttpClient {
             // outgoing request so the Netra backend can join the active trace.
             instance.interceptors.request.use(
                 (config) => {
+                    resolveApiUrl("", baseURL); // Throws if the endpoint can't be used.
                     const traceHeaders = injectTraceContextHeaders({});
                     Object.assign(config.headers, traceHeaders);
                     // axios' own timeout ends when the response starts. The signal

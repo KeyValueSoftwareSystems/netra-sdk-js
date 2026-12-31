@@ -6,7 +6,7 @@ import { Config } from "../config";
 import { NetraLogger } from "../netraLogger";
 import { apiPath } from "../utils/api-path";
 import { injectTraceContextHeaders } from "../utils/context-propagation";
-import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect } from "../utils/redirects";
+import { MAX_API_REDIRECTS, MAX_API_RESPONSE_BYTES, resolveApiRedirect, resolveApiUrl } from "../utils/redirects";
 
 export interface HttpClientConfig {
   baseUrl: string;
@@ -31,13 +31,6 @@ class RefusedResponseError extends Error {}
 /** Free the connection of a response that will not be read. A failure to cancel changes nothing for the caller. */
 async function discardBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});
-}
-
-/** `fetch` refuses a URL with credentials too, but its error prints them. */
-function assertNoCredentials(url: URL): void {
-  if (url.username || url.password) {
-    throw new Error("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
-  }
 }
 
 function parseJson<T>(text: string): T {
@@ -166,7 +159,7 @@ export class NetraHttpClient {
     }
 
     try {
-      const url = this.resolveUrl(path);
+      const url = resolveApiUrl(path, this.baseUrl);
       if (params) {
         Object.entries(params).forEach(([key, value]) => {
           if (value !== undefined && value !== null) {
@@ -195,26 +188,12 @@ export class NetraHttpClient {
     }
 
     try {
-      const url = this.resolveUrl(path);
+      const url = resolveApiUrl(path, this.baseUrl);
       return await this.request<T>("POST", url, body ? JSON.stringify(body) : undefined);
     } catch (error) {
       NetraLogger.notice("error", `netra: POST ${path} failed:`, error);
       return { data: {} as T, status: 0, ok: false };
     }
-  }
-
-  /**
-   * The value is left out of the message, because an endpoint can hold credentials.
-   */
-  private resolveUrl(path: string): URL {
-    let url: URL;
-    try {
-      url = new URL(path, this.baseUrl);
-    } catch {
-      throw new Error("the API URL is not valid; check NETRA_OTLP_ENDPOINT");
-    }
-    assertNoCredentials(url);
-    return url;
   }
 
   /**
@@ -282,7 +261,6 @@ export class NetraHttpClient {
       }
       try {
         url = resolveApiRedirect(location, url);
-        assertNoCredentials(url);
       } catch (error) {
         throw new RefusedResponseError(error instanceof Error ? error.message : String(error));
       }

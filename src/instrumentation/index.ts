@@ -618,10 +618,12 @@ async function initCustomInstrumentationsAsync(
 function withoutCredentials(endpoint: string): string {
   try {
     const { protocol, host, pathname } = new URL(endpoint);
-    return `${protocol}//${host}${pathname}`;
+    // Without a scheme, "user:password@host" parses as the scheme "user:" and a path.
+    if (protocol === "http:" || protocol === "https:") return `${protocol}//${host}${pathname}`;
   } catch {
-    return "(not a valid URL)";
+    // Reported below.
   }
+  return "(not a valid http or https URL)";
 }
 
 function initOpenTelemetryInstrumentations(

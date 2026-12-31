@@ -37,7 +37,7 @@ async function start(env: Record<string, string>): Promise<{ result: Result; out
   });
   const line = stdout.split("\n").find((text) => text.startsWith("RESULT "));
   if (!line) throw new Error(`no result: ${stdout}${stderr}`);
-  return { result: JSON.parse(line.slice("RESULT ".length)), output: stdout + stderr };
+  return { result: JSON.parse(line.slice("RESULT ".length)), output: stdout.replace(line, "") + stderr };
 }
 
 const cases = (list: Array<{ name: string; env: Record<string, string> }>) => list;
@@ -73,8 +73,12 @@ describe("requests the SDK makes by itself", () => {
 });
 
 describe("debug mode", () => {
-  it.each(["user:hunter2@", "user:hunter2@not a url:"])("does not print the credentials of the endpoint http://%s…", async (credentials) => {
-    const { output } = await start({ NETRA_DEBUG: "true", ENDPOINT_PREFIX: `http://${credentials}` });
+  it.each([
+    "http://user:hunter2@",
+    "http://user:hunter2@not a url:",
+    "user:hunter2@",
+  ])("does not print the credentials of the endpoint %s…", async (prefix) => {
+    const { output } = await start({ NETRA_DEBUG: "true", ENDPOINT_PREFIX: prefix });
     expect(output).toContain("OTLP Endpoint:");
     expect(output).not.toContain("hunter2");
   }, 60_000);

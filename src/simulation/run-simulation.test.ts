@@ -152,6 +152,25 @@ describe("runSimulation API limits", () => {
 
     it("returns null, without throwing, when the endpoint is not a URL", async () => {
         expect(await simulationFor("not a url").runSimulation(options(new RecordingTask()))).toBeNull();
+        expect(loggedText()).toContain("the API URL is not valid; check NETRA_OTLP_ENDPOINT");
+        expect(loggedText()).not.toContain("not a url");
+    });
+
+    it("refuses an endpoint with credentials, as other API calls do", async () => {
+        const api = await serve((request, res) => answer(request, res));
+        const simulation = simulationFor(api.url.replace("//", "//user:hunter2@"));
+        expect(await simulation.runSimulation(options(new RecordingTask()))).toBeNull();
+        expect(api.seen).toEqual([]);
+        expect(loggedText()).toContain("the API URL must not contain credentials; check NETRA_OTLP_ENDPOINT");
+        expect(loggedText()).not.toContain("hunter2");
+    });
+
+    it("refuses a redirect that adds credentials", async () => {
+        const api = await serve((_request, res) => redirect(res, 307, api.url.replace("//", "//user:hunter2@")));
+        expect(await simulationFor(api.url).runSimulation(options(new RecordingTask()))).toBeNull();
+        expect(api.seen).toHaveLength(1);
+        expect(loggedText()).toContain("must not contain credentials");
+        expect(loggedText()).not.toContain("hunter2");
     });
 });
 
@@ -350,6 +369,19 @@ describe("runSimulation attachments", () => {
         await runAndExpectNoAddress(`${closed.url}/a.txt`, "127.0.0.1");
     });
 
+    it("reports a certificate error to Netra by its code, without the names in the certificate", async () => {
+        // As Node words it. Raised from the lookup, because it takes the same way through axios as a socket error.
+        const message = "Hostname/IP does not match certificate's altnames: Host: files.example.test. is not in the cert's altnames: DNS:vault.corp.test, IP Address:10.20.30.42";
+        vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as never);
+        const lookup = dns.lookup;
+        vi.spyOn(dns, "lookup").mockImplementation(((host: string, opts: any, callback: any) => {
+            if (host !== "files.example.test") return (lookup as any)(host, opts, callback);
+            callback(Object.assign(new Error(message), { code: "ERR_TLS_CERT_ALTNAME_INVALID" }));
+        }) as any);
+        const reason = await runAndExpectNoAddress("https://files.example.test/a.txt", "10.20.30.42");
+        expect(reason).toBe("Failed to download file 'a.txt': ERR_TLS_CERT_ALTNAME_INVALID");
+    });
+
     /** Run with an attachment that fails, and compare the local log with the PATCH sent to Netra. */
     async function runAndExpectNoAddress(downloadUrl: string, address: string) {
         const api = await serve((request, res) =>
@@ -364,6 +396,7 @@ describe("runSimulation attachments", () => {
         expect(downloadLines).toHaveLength(1);
         expect(downloadLines[0]).toContain(address);
         notice.mock.calls.length = 0;
+        return reasons[0];
     }
 
     it("refuses a file over NETRA_SIMULATION_MAX_FILE_BYTES", async () => {
