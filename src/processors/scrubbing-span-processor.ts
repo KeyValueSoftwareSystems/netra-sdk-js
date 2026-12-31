@@ -22,6 +22,7 @@
 import { AttributeValue, Context, Span } from "@opentelemetry/api";
 import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NetraLogger } from "../netraLogger";
+import { classifyName } from "../utils/secret-names";
 
 // Sensitive patterns for data detection
 const SENSITIVE_PATTERNS: Record<string, RegExp> = {
@@ -53,33 +54,6 @@ const SENSITIVE_PATTERNS: Record<string, RegExp> = {
 // Generic pattern for long digit sequences (credit/debit cards)
 const LONG_DIGIT_PATTERN = /(?<!\d)\d{13,19}(?!\d)/g;
 
-// Attribute names are split into parts on separators and camelCase, so `netra.span.type`
-// and `max_tokens` are kept while `dbPassword` and `openaiApiKey` are scrubbed (JS-SEC-021).
-const SENSITIVE_KEY_PARTS = new Set(["pwd", "auth", "authorization", "bearer", "cookie", "cookies"]);
-// A part containing one of these is sensitive (`passwordHash`, `jwtsecret`, `x-apikey`).
-const SENSITIVE_KEY_STEMS = /password|passwd|passphrase|secret|credential|apikey|privatekey|accesstoken|refreshtoken|authtoken/;
-// `key` and `token` are sensitive only after one of these (`signing_key`, not `cache.key`).
-const SECRET_QUALIFIERS = new Set([
-  "api",
-  "private",
-  "secret",
-  "encryption",
-  "signing",
-  "access",
-  "auth",
-  "refresh",
-  "session",
-  "id",
-  "client",
-  "license",
-  "subscription",
-  "master",
-  "csrf",
-  "jwt",
-  "oauth",
-  "bearer",
-]);
-
 const SCRUB_REPLACEMENT = "[SCRUBBED]";
 
 // JSON nested deeper than this (counting JSON inside JSON strings) is scrubbed as plain text.
@@ -87,28 +61,16 @@ const MAX_JSON_DEPTH = 100;
 
 const JSON_CONTAINER_START = /^\s*[[{]/;
 
+// Numbers from here up are as long as a card number, so they are not taken for a token count.
+const TOKEN_COUNT_LIMIT = 10 ** 12;
+
+/** Usage and cost entries, and their fields whose numbers are kept: a long cost looks like a card or phone number. */
+const USAGE_ATTRIBUTE = "netra.usage";
+const USAGE_NUMBER_FIELDS = ["units_used", "cost_in_usd"];
+
 class JsonTooDeepError extends Error {}
 
 type SetAttributeFn = (key: string, value: AttributeValue) => Span;
-
-function keyParts(key: string): string[] {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
-
-export function isSensitiveKey(key: string): boolean {
-  const parts = keyParts(key);
-  return parts.some(
-    (part, i) =>
-      SENSITIVE_KEY_PARTS.has(part) ||
-      SENSITIVE_KEY_STEMS.test(part) ||
-      ((part === "key" || part === "token") && i > 0 && SECRET_QUALIFIERS.has(parts[i - 1])),
-  );
-}
 
 function scrubStringValue(value: string): string {
   let scrubbed = value;
@@ -126,56 +88,21 @@ function scrubStringValue(value: string): string {
   return scrubbed;
 }
 
-// Words that make a key inside JSON (tool arguments, message lists) sensitive.
-const SENSITIVE_JSON_KEY_WORDS = new Set([
-  "password",
-  "passwd",
-  "pwd",
-  "secret",
-  "secrets",
-  "credential",
-  "credentials",
-  "cookie",
-  "authorization",
-  "bearer",
-]);
-// Keys sensitive only as a whole, so that e.g. `author` or `max_tokens` are kept.
-const SENSITIVE_JSON_KEYS = new Set(["auth", "apikey", "token"]);
-// `<qualifier>_key` / `<qualifier>_token`, e.g. `api_key`, `accessToken`, but not `keyword` or `sort_key`.
-const SENSITIVE_KEY_QUALIFIERS = new Set([
-  "api",
-  "private",
-  "secret",
-  "access",
-  "refresh",
-  "session",
-  "id",
-  "auth",
-  "client",
-  "encryption",
-  "signing",
-]);
+function isTokenCount(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) < TOKEN_COUNT_LIMIT;
+}
 
 /**
- * Whether a key inside JSON holds a credential. Matched by whole words of the key (`dbPassword`,
- * `x-api-key`, `access_token`), so ordinary
- * argument names such as `author`, `keyword` or `timespan` keep their values.
+ * Hide the value under a name that is not ordinary (JS-SEC-021). Each item of a
+ * list is hidden, so the number of items stays visible. `null` is kept, and an
+ * object is scrubbed by its own keys.
  */
-function isSensitiveJsonKey(key: string): boolean {
-  const normalized = key
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (SENSITIVE_JSON_KEYS.has(normalized)) return true;
-  const words = normalized.split("_");
-  if (words.some((word) => SENSITIVE_JSON_KEY_WORDS.has(word))) return true;
-  const last = words[words.length - 1];
-  return (
-    (last === "key" || last === "token") &&
-    words.length > 1 &&
-    SENSITIVE_KEY_QUALIFIERS.has(words[words.length - 2])
-  );
+function hideValue(value: unknown, kind: "secret" | "count", depth: number): unknown {
+  if (depth > MAX_JSON_DEPTH) throw new JsonTooDeepError();
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map((item) => hideValue(item, kind, depth + 1));
+  if (typeof value === "object") return scrubJsonObject(value as Record<string, unknown>, depth);
+  return kind === "count" && isTokenCount(value) ? value : SCRUB_REPLACEMENT;
 }
 
 /**
@@ -225,7 +152,7 @@ function scrubJsonValue(value: unknown, depth: number): unknown {
 }
 
 /**
- * Scrub a parsed JSON object: a sensitive key's value is replaced, as for attribute keys,
+ * Scrub a parsed JSON object: values are hidden by the name of their key, as for attributes,
  * and keys are scrubbed for patterns. A scrubbed key that clashes with another key gets a
  * numeric suffix, so no value is lost.
  */
@@ -242,43 +169,70 @@ function scrubJsonObject(obj: Record<string, unknown>, depth: number): Record<st
         newKey = `${base}_${suffix}`;
       }
     }
-    const scrubbed = isSensitiveJsonKey(key) && typeof item !== "object"
-      ? SCRUB_REPLACEMENT
-      : scrubJsonValue(item, depth + 1);
+    const kind = classifyName(key);
+    const scrubbed = kind === "ordinary" ? scrubJsonValue(item, depth + 1) : hideValue(item, kind, depth + 1);
     changed ||= newKey !== key || scrubbed !== item;
     result[newKey] = scrubbed;
   }
   return changed ? result : obj;
 }
 
-function scrubDict(obj: Record<string, unknown>): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    result[k] = scrubAny(k, v);
+/**
+ * Scrub the value of an attribute that names a secret or a token count.
+ *
+ * A list that is not of one simple type arrives here as JSON, because the
+ * serialization layer runs first. Anything else in a string is hidden whole.
+ */
+function hideAttribute(value: unknown, kind: "secret" | "count"): unknown {
+  if (typeof value === "string" && value.trimStart().startsWith("[")) {
+    let items: unknown;
+    try {
+      items = JSON.parse(value);
+    } catch {
+      return SCRUB_REPLACEMENT;
+    }
+    return JSON.stringify(hideValue(items, kind, 1));
   }
-  return result;
+  const hidden = hideValue(value, kind, 1);
+  // OpenTelemetry drops an array with more than one type.
+  const isMixed = Array.isArray(hidden) && hidden.includes(SCRUB_REPLACEMENT) && hidden.some(isTokenCount);
+  return isMixed ? hidden.map((item) => (typeof item === "number" ? String(item) : item)) : hidden;
 }
 
-function scrubList(arr: unknown[]): unknown[] {
-  return arr.map((item) => {
-    if (typeof item === "string") return scrubText(item);
-    if (Array.isArray(item)) return scrubList(item);
-    if (typeof item === "object" && item !== null) {
-      return scrubDict(item as Record<string, unknown>);
-    }
-    return item;
-  });
+/** Scrub `netra.usage`, keeping it a valid JSON list: core ignores every entry otherwise. */
+function scrubUsage(value: string): string {
+  let usage: unknown;
+  try {
+    usage = JSON.parse(value);
+  } catch {
+    return scrubStringValue(value);
+  }
+  let scrubbed: unknown;
+  try {
+    scrubbed = scrubJsonValue(usage, 1);
+  } catch (e) {
+    if (e instanceof JsonTooDeepError || e instanceof RangeError) return JSON.stringify(SCRUB_REPLACEMENT);
+    throw e;
+  }
+  if (scrubbed === usage) return value;
+  if (Array.isArray(usage) && Array.isArray(scrubbed)) {
+    scrubbed = scrubbed.map((entry, i) => {
+      const original = usage[i];
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+      const numbers = USAGE_NUMBER_FIELDS.filter((field) => Number.isFinite(original[field]));
+      return { ...entry, ...Object.fromEntries(numbers.map((field) => [field, original[field]])) };
+    });
+  }
+  return JSON.stringify(scrubbed);
 }
 
 function scrubAny(key: string, value: unknown): unknown {
-  if (isSensitiveKey(key) && typeof value !== "object" && !Array.isArray(value)) {
-    return SCRUB_REPLACEMENT;
-  }
+  if (key === USAGE_ATTRIBUTE && typeof value === "string") return scrubUsage(value);
+  const kind = classifyName(key);
+  if (kind !== "ordinary") return hideAttribute(value, kind);
   if (typeof value === "string") return scrubText(value);
-  if (Array.isArray(value)) return scrubList(value);
-  if (typeof value === "object" && value !== null) {
-    return scrubDict(value as Record<string, unknown>);
-  }
+  if (Array.isArray(value)) return value.map((item) => (typeof item === "number" ? item : scrubJsonValue(item, 1)));
+  if (typeof value === "object" && value !== null) return scrubJsonObject(value as Record<string, unknown>, 1);
   return value;
 }
 
@@ -292,8 +246,19 @@ function scrubValue(key: string, value: AttributeValue): AttributeValue {
   }
 }
 
+/** Text that is not an attribute value: names and status messages. Fails closed as well. */
+function scrubLabel(text: unknown): string {
+  try {
+    return scrubStringValue(String(text));
+  } catch (e) {
+    NetraLogger.debug("ScrubbingSpanProcessor: error scrubbing a name or status", e);
+    return SCRUB_REPLACEMENT;
+  }
+}
+
+/** `attrs` can also be the time of an event: a number, a Date or `[seconds, nanoseconds]`. */
 function scrubAttributes(attrs: unknown): unknown {
-  if (!attrs || typeof attrs !== "object" || Array.isArray(attrs)) return attrs;
+  if (!attrs || typeof attrs !== "object" || Array.isArray(attrs) || attrs instanceof Date) return attrs;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(attrs as Record<string, unknown>)) {
     out[k] = v === undefined ? v : scrubValue(k, v as AttributeValue);
@@ -327,7 +292,7 @@ export class ScrubbingSpanProcessor implements SpanProcessor {
     }
     const name = (span as any).name;
     if (typeof name === "string") {
-      const scrubbedName = scrubStringValue(name);
+      const scrubbedName = scrubLabel(name);
       if (scrubbedName !== name) span.updateName(scrubbedName);
     }
   }
@@ -341,7 +306,7 @@ export class ScrubbingSpanProcessor implements SpanProcessor {
     const addEvent = s.addEvent?.bind(span);
     if (addEvent) {
       s.addEvent = (name: string, attributesOrTime?: unknown, time?: unknown) => {
-        return addEvent(name, scrubAttributes(attributesOrTime), time);
+        return addEvent(scrubLabel(name), scrubAttributes(attributesOrTime), time);
       };
     }
     const setStatus = s.setStatus?.bind(span);
@@ -349,13 +314,13 @@ export class ScrubbingSpanProcessor implements SpanProcessor {
       s.setStatus = (status: { code: number; message?: string }) =>
         setStatus(
           status && typeof status.message === "string"
-            ? { ...status, message: scrubStringValue(status.message) }
+            ? { ...status, message: scrubLabel(status.message) }
             : status,
         );
     }
     const updateName = s.updateName?.bind(span);
     if (updateName) {
-      s.updateName = (name: string) => updateName(typeof name === "string" ? scrubStringValue(name) : name);
+      s.updateName = (name: string) => updateName(scrubLabel(name));
     }
   }
 

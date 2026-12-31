@@ -68,6 +68,14 @@ const NOT_SECRET_NAMES = new Set(
   ].map((name) => name.replace(/-/g, "")),
 );
 
+/** Whether one part of a name makes the whole name secret. */
+function isSecretPart(part: string): boolean {
+  return (
+    SECRET_PARTS.has(part) ||
+    (SECRET_PART_SUFFIXES.some((suffix) => part.endsWith(suffix)) && !ORDINARY_WORDS.has(part))
+  );
+}
+
 /** Whether the value of a header or URL parameter with this name must not be recorded. Ignores case; `_` counts as `-`. */
 export function isSecretName(name: string): boolean {
   const normalized = name.toLowerCase().replace(/_/g, "-");
@@ -76,12 +84,76 @@ export function isSecretName(name: string): boolean {
   const parts = normalized.split("-");
   return (
     SECRET_LAST_PARTS.has(parts[parts.length - 1]) ||
-    parts.some(
-      (part) =>
-        SECRET_PARTS.has(part) ||
-        (SECRET_PART_SUFFIXES.some((suffix) => part.endsWith(suffix)) && !ORDINARY_WORDS.has(part)),
-    )
+    parts.some(isSecretPart)
   );
+}
+
+// The rest of this section is for scrubbing: names of attributes and of keys inside JSON.
+
+/** Secret as a whole part, on top of the parts above. Lists often have plural names. */
+const SCRUBBED_PARTS = new Set(["auth", "authorization", "bearer", "cookie", "cookies"]);
+const SCRUBBED_PLURAL_SUFFIXES = ["keys", "passwords"];
+
+/** Names that hold no credential in application data, in the form of `NOT_SECRET_NAMES`. */
+const ORDINARY_DATA_NAMES = new Set(
+  [...NOT_SECRET_NAMES, "primarykey", "foreignkey", "objectkey", "rowkey", "answerkey"].filter((name) => name !== "tokencount"),
+);
+
+/** `<word>_tokens` holds credentials after one of these (`time` is for `one_time_tokens`). The same list as in Python. */
+const CREDENTIAL_TOKEN_QUALIFIERS = new Set([
+  "api", "private", "secret", "access", "refresh", "session", "id", "auth", "client", "encryption", "signing",
+  "otp", "mfa", "pin", "time", "verification", "reset", "csrf", "xsrf", "jwt", "device", "bot", "github", "slack",
+]);
+
+/** A count, limit or duration, by the words of its name. */
+const TOKEN_COUNT_WORDS = / (?:\S*tokens|token (?:count|limit|budget)) /;
+const TOKEN_TIMING_WORDS = / time (?:to first|to first output|per output) token $/;
+const OPENINFERENCE_TOKEN_COUNT = /^llm\.token_count\./;
+
+function isScrubbedPart(part: string): boolean {
+  if (SCRUBBED_PARTS.has(part) || isSecretPart(part)) return true;
+  return SCRUBBED_PLURAL_SUFFIXES.some((suffix) => part.endsWith(suffix)) && !ORDINARY_WORDS.has(part.slice(0, -1));
+}
+
+/** The parts of a name in lower case: `dbPassword` and `x-api-key` as `db`, `password` and `x`, `api`, `key`. */
+function nameParts(name: string): string[] {
+  return name
+    .replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+/** Whether a word before `token` or `tokens` says that it is a credential, as in `otp_tokens`. */
+function hasCredentialTokens(parts: string[]): boolean {
+  return parts.some((part, i) => {
+    const stem = /^(.*)tokens?$/.exec(part)?.[1];
+    return stem !== undefined && CREDENTIAL_TOKEN_QUALIFIERS.has(stem || parts[i - 1]);
+  });
+}
+
+/**
+ * How scrubbing treats the value under a name:
+ * - `secret`: hidden
+ * - `count`: a token count, limit or duration. Numbers are kept, anything else is hidden
+ * - `ordinary`: only scrubbed for patterns
+ */
+export function classifyName(name: string): "secret" | "count" | "ordinary" {
+  const parts = nameParts(name);
+  const lastDot = name.lastIndexOf(".");
+  const lastParts = lastDot < 0 ? parts : nameParts(name.slice(lastDot + 1));
+  // An exception is about the name after the last dot. The parts before it still count.
+  const lastName = lastParts.join("").replace(/^x/, "");
+  if (ORDINARY_DATA_NAMES.has(lastName) || ORDINARY_DATA_NAMES.has(lastName.replace(/s$/, ""))) {
+    return parts.slice(0, parts.length - lastParts.length).some(isScrubbedPart) ? "secret" : "ordinary";
+  }
+  const words = ` ${parts.join(" ")} `;
+  if (TOKEN_COUNT_WORDS.test(words) || TOKEN_TIMING_WORDS.test(words) || OPENINFERENCE_TOKEN_COUNT.test(name)) {
+    const others = parts.filter((part) => !/tokens?$/.test(part));
+    return hasCredentialTokens(parts) || others.some(isScrubbedPart) ? "secret" : "count";
+  }
+  return parts.some(isScrubbedPart) ? "secret" : "ordinary";
 }
 
 function decodeParameterName(raw: string): string {
