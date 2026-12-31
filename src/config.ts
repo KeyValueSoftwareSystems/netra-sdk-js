@@ -356,9 +356,12 @@ export class Config {
         result[name] = value;
         continue;
       }
+      // Only what can be a header name: with "Authorization: Basic abc==" the secret is before the first "=".
+      const shownName = /^[!#$%&'*+.^_`|~0-9A-Za-z-]*/.exec(name)?.[0] ?? "";
       NetraLogger.notice(
         "error",
-        `The header "${name.replace(/[^\x20-\x7e]/g, "?")}" is not sent, because it contains a line break or another character that headers can't have.`,
+        `The header "${shownName}" is not sent, because its name or value has a line break or another character that headers can't have. ` +
+          "In NETRA_HEADERS, write headers as name=value, separated by commas.",
       );
     }
     return result;

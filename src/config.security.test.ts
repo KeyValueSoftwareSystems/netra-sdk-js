@@ -104,6 +104,19 @@ describe("Config security", () => {
     expect(cfg.headers["x-api-key"]).toBe(KEY);
   });
 
+  it.each(["Authorization: Basic RkFLRTpzZWNyZXQ==", "x-api-key: RkFLRTpzZWNyZXQ=="])(
+    "the message about the header in NETRA_HEADERS=\"%s\" does not print its value",
+    (value) => {
+      process.env.NETRA_HEADERS = value;
+      expect(new Config().headers).toEqual({});
+      const messages = vi.mocked(NetraLogger.notice).mock.calls.map(([, m]) => String(m));
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain(`The header "${value.split(":")[0]}" is not sent`);
+      expect(messages[0]).toContain("name=value");
+      expect(messages[0]).not.toContain("RkFL");
+    },
+  );
+
   describe("SEC-007: nothing secret or shared is left in process.env", () => {
     it("does not copy the key, headers or endpoint into TRACELOOP_* variables", () => {
       process.env.NETRA_OTLP_ENDPOINT = "https://api.getnetra.ai/telemetry";

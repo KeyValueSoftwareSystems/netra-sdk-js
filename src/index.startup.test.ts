@@ -59,6 +59,12 @@ it("importing the SDK registers no propagator and does not load Traceloop, and a
   expect(result).toEqual({ afterImport: { propagatorFields: [], traceloop: 0 }, spans: 1 });
 }, 120_000);
 
+it("a finished process that never calls shutdown() is not kept alive by retries to an endpoint that refuses connections", () => {
+  const start = Date.now();
+  runScript(bundleFixture("unreachable-endpoint", outDir.path), [], { NETRA_API_KEY: "fake-key", NETRA_OTLP_ENDPOINT: "http://127.0.0.1:9/telemetry" });
+  expect(Date.now() - start).toBeLessThan(10_000);
+}, 60_000);
+
 // C-AC10
 it.each([["each span at once", ""], ["batches", "1"]])(
   "the process ends within 7 s of shutdown() when the endpoint hangs, exporting %s",

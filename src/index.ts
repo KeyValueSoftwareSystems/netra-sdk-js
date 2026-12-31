@@ -405,8 +405,7 @@ export class Netra {
         flushPromise.then(() => true),
         new Promise<boolean>((resolve) => {
           flushTimer = setTimeout(() => resolve(false), FLUSH_TIMEOUT_MS);
-          // Don't let the budget itself hold the process open after the flush.
-          flushTimer.unref?.();
+          // Cleared below. Not unref'd: a retry waiting for its backoff does not keep the process alive.
         }),
       ]);
       if (!flushed) {

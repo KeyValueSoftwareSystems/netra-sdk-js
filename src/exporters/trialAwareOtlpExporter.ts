@@ -88,6 +88,8 @@ const MAX_BACKOFF_MS = 5_000;
 const MAX_RESPONSE_BODY_BYTES = 64 * 1024;
 /** Statuses worth retrying: the batch was not processed and may be next time. */
 const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
+/** How long shutdown() waits for uploads that were accepted before it. */
+const SHUTDOWN_TIMEOUT_MS = 5_000;
 /** At most one warning about lost spans per interval. */
 const LOSS_NOTICE_INTERVAL_MS = 10_000;
 
@@ -253,7 +255,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     const deadline = Date.now() + this._timeoutMillis;
     let last: AttemptResult = { body: "" };
     let attempt = 0;
-    const stopped = () => this._isShutdown || this._abortEpoch !== epoch;
+    const stopped = () => this._abortEpoch !== epoch;
 
     while (attempt < MAX_ATTEMPTS && !stopped()) {
       attempt++;
@@ -317,7 +319,7 @@ export class TrialAwareOTLPExporter implements SpanExporter {
     this._lossNoticeTimer.unref?.();
   }
 
-  /** Backoff wait that ends early when the exporter shuts down. */
+  /** Backoff wait that ends early when pending exports are aborted. */
   private _sleep(ms: number): Promise<void> {
     return new Promise<void>((resolve) => {
       const wake = () => {
@@ -326,6 +328,8 @@ export class TrialAwareOTLPExporter implements SpanExporter {
         resolve();
       };
       const timer = setTimeout(wake, ms);
+      // A finished app must not stay alive for retries: its exit starts the flush, which has its own limit.
+      timer.unref?.();
       this._sleepers.add(wake);
     });
   }
@@ -415,17 +419,21 @@ export class TrialAwareOTLPExporter implements SpanExporter {
   }
 
   /**
-   * Stops new exports and aborts in-flight requests, so an open socket to a
-   * hung endpoint cannot keep the process alive after shutdown (JS-PERF-003).
+   * Stops new exports, waits a short time for the ones already accepted, and
+   * aborts what is left, so an open socket to a hung endpoint cannot keep the
+   * process alive after shutdown (JS-PERF-003).
    */
   async shutdown(): Promise<void> {
     this._isShutdown = true;
-    // Queued batches start, see the shutdown flag and fail at once.
-    while (this._queue.length) this._queue.shift()!();
-    for (const wake of [...this._sleepers]) wake();
-    for (const req of this._activeRequests) req.destroy();
-    this._activeRequests.clear();
-    await Promise.allSettled([...this._inFlight]);
+    if (this._inFlight.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // Not unref'd: a retry that waits for its backoff has nothing else that keeps the process alive.
+      const limit = new Promise<void>((resolve) => (timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS)));
+      await Promise.race([Promise.allSettled([...this._inFlight]), limit]);
+      clearTimeout(timer);
+      this.abortPending();
+      await Promise.allSettled([...this._inFlight]);
+    }
     // The last losses would otherwise wait for a timer that may never run.
     clearTimeout(this._lossNoticeTimer);
     this._noticeLoss();

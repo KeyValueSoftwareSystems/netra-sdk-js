@@ -204,8 +204,9 @@ describe("TrialAwareOTLPExporter", () => {
       const pending = [exportSpan(exporter), exportSpan(exporter)];
       await Promise.all(Array.from({ length: 100 }, () => exportSpan(exporter)));
       expect(lost()).toEqual([1]);
-      await exporter.shutdown(); // reports the rest, with the two that were still pending
-      await Promise.all(pending);
+      const shutdown = exporter.shutdown(); // reports the rest, with the two that were still pending
+      await vi.advanceTimersByTimeAsync(5_000);
+      await Promise.all([shutdown, ...pending]);
       expect(lost()).toEqual([1, 101]);
       await server.close();
     });
@@ -244,7 +245,18 @@ describe("TrialAwareOTLPExporter", () => {
     await server.close();
   });
 
-  it("PERF-003: shutdown() aborts an in-flight export to a hung endpoint", async () => {
+  it("shutdown() waits for uploads that are sending, queued or about to be retried", async () => {
+    const server = await startServer((_q, res, n) => setTimeout(() => (n === 1 ? json(res, 503, {}) : json(res, 200, {})), 200));
+    const exporter = new TrialAwareOTLPExporter({ url: server.url, maxConcurrentExports: 4 });
+    const pending = Array.from({ length: 10 }, () => exportOnce(exporter));
+    await exporter.shutdown();
+    expect((await Promise.all(pending)).map((r) => r.code)).toEqual(Array(10).fill(ExportResultCode.SUCCESS));
+    expect((await exportOnce(exporter)).code).toBe(ExportResultCode.SUCCESS); // accepted and ignored
+    expect(server.requests()).toBe(11);
+    await server.close();
+  }, 10_000);
+
+  it("PERF-003: shutdown() aborts an export to a hung endpoint after 5 s", async () => {
     const server = await startServer(() => { /* never answers */ });
     const exporter = new TrialAwareOTLPExporter({ url: server.url, timeoutMillis: 30_000 });
     const pending = exportOnce(exporter);
@@ -252,9 +264,10 @@ describe("TrialAwareOTLPExporter", () => {
     const t0 = Date.now();
     await exporter.shutdown();
     expect((await pending).code).toBe(ExportResultCode.FAILED);
-    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(Date.now() - t0).toBeGreaterThan(4_900);
+    expect(Date.now() - t0).toBeLessThan(6_000);
     await server.close();
-  });
+  }, 10_000);
 
   it("PERF-003: abortPending() aborts in-flight exports and keeps the exporter usable", async () => {
     let hang = true;
