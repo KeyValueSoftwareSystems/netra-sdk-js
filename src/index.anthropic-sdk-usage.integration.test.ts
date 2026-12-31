@@ -5,7 +5,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { Attributes, trace } from "@opentelemetry/api";
 import { ExportResultCode } from "@opentelemetry/core";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MockServer, sendJSON, sendSSE, startMockServer } from "./__fixtures__/llm-test-utils";
 import { NetraConfig, NetraInstruments } from "./config";
 import { TrialAwareOTLPExporter } from "./exporters";
@@ -39,6 +39,9 @@ const EVENTS = [
   { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
   { type: "message_stop" },
 ].map((data) => ({ event: data.type, data }));
+
+const respond: Parameters<MockServer["handle"]>[0] = (_req, res, body) =>
+  body.stream ? sendSSE(res, EVENTS) : sendJSON(res, 200, MESSAGE);
 
 interface ExportedSpan {
   name: string;
@@ -82,9 +85,7 @@ describe("usage of an Anthropic call that the Anthropic SDK also traces", () => 
 
   beforeAll(async () => {
     server = await startMockServer();
-    server.handle((_req, res, body) =>
-      body.stream ? sendSSE(res, EVENTS) : sendJSON(res, 200, MESSAGE),
-    );
+    server.handle(respond);
   });
 
   beforeEach(() => {
@@ -158,6 +159,42 @@ describe("usage of an Anthropic call that the Anthropic SDK also traces", () => 
     });
 
     expect(countedSpans()).toEqual([[ANTHROPIC_SDK_SPAN, 5, 2]]);
+  });
+
+  const createStream = () => client.messages.create({ ...PARAMS, stream: true });
+  const messageStream = async () => client.messages.stream(PARAMS);
+
+  // Neither stream gives Netra's span the final output count: it keeps the 1
+  // from `message_start`, as with SDK versions that don't trace.
+  it.each([
+    ["messages.create with stream: true", "anthropic.chat", createStream],
+    ["messages.stream", "anthropic.stream", messageStream],
+  ])("is counted once when the app leaves %s early", async (_label, netraSpanName, open) => {
+    await run(async () => {
+      for await (const _ of await open()) break;
+    });
+
+    await vi.waitFor(() => expect(exported.map(({ name }) => name)).toContain(netraSpanName));
+    expect(countedSpans()).toEqual([[netraSpanName, 5, 1]]);
+  });
+
+  it.each([
+    // Netra records no usage for a failed stream, so it comes from the SDK's
+    // span, which leaves out an output count that isn't final.
+    ["messages.create with stream: true", "anthropic.chat", createStream, undefined],
+    ["messages.stream", "anthropic.stream", messageStream, 1],
+  ])("is counted once when the connection drops during %s", async (_label, netraSpanName, open, outputTokens) => {
+    server.handle((_req, res) => {
+      sendSSE(res, EVENTS.slice(0, 3), { end: false });
+      setTimeout(() => res.destroy(), 20);
+    });
+    onTestFinished(() => server.handle(respond));
+    await run(async () => {
+      await expect(open().then(drain)).rejects.toThrow();
+    });
+
+    await vi.waitFor(() => expect(exported.map(({ name }) => name)).toContain(netraSpanName));
+    expect(countedSpans()).toEqual([[netraSpanName, 5, outputTokens]]);
   });
 
   it("moves no content to the exported spans when traceContent is false", async () => {

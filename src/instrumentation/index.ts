@@ -894,7 +894,7 @@ function addCustomSpanProcessors(
     //      those spans, outside every other wrapper, so usage it puts back
     //      still flows through the full chain.
     const anthropicSdkUsageProcessor = new AnthropicSdkUsageProcessor(
-      (span) => filteringExporter?.isDropped(span) ?? false,
+      (span) => filteringExporter?.isBlockedByName(span) ?? false,
     );
     provider.addSpanProcessor(anthropicSdkUsageProcessor);
 

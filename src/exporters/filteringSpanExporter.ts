@@ -150,11 +150,12 @@ export class FilteringSpanExporter implements SpanExporter {
     this.exporter.export(survivingSpans, resultCallback);
   }
 
-  /** Whether the name, local or root-instrument rules drop `span`, judged on its own. */
-  isDropped(span: ReadableSpan): boolean {
-    const blockedByName = this.findSpansBlockedByName([span]);
-    if (blockedByName.size > 0) return true;
-    return findRootSpansBlocked([span]).rootConnectedIds.has(span.spanContext().spanId);
+  /**
+   * Whether a global or local name rule drops `span`, whichever batch it is in.
+   * @internal
+   */
+  isBlockedByName(span: ReadableSpan): boolean {
+    return matchesAnyPattern(span.name, this.compiled) || this.isLocallyBlocked(span, span.name);
   }
 
   shutdown(): Promise<void> {
@@ -198,9 +199,7 @@ export class FilteringSpanExporter implements SpanExporter {
       const traceId = getTraceId(span);
       if (traceId && isTraceIdBlocked(traceId)) continue;
 
-      const name = span.name;
-      const globallyBlocked = matchesAnyPattern(name, this.compiled);
-      if (!globallyBlocked && !this.isLocallyBlocked(span, name)) continue;
+      if (!this.isBlockedByName(span)) continue;
 
       const spanId = span.spanContext().spanId;
       const parentCtx = normalizeParent(span.parentSpanContext);
