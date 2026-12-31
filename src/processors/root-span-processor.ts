@@ -3,9 +3,20 @@ import { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NetraLogger } from "../netraLogger";
 
 export class RootSpanProcessor implements SpanProcessor {
+  /**
+   * Upper bound on tracked roots. A root that never ends (a stream nobody
+   * reads, `Netra.startSpan()` without `end()`) would otherwise stay here for
+   * the life of the process (JS-MEM-005). Past the cap the oldest root is
+   * dropped, which only costs it the annotations looked up by trace id.
+   */
+  static readonly MAX_TRACKED_ROOTS = 10_000;
+
   private static _rootOf = new WeakMap<object, Span>();
 
   private static readonly _rootSpans = new Map<string, Set<Span>>();
+
+  /** Every root in `_rootSpans`, oldest first. */
+  private static readonly _openRoots = new Set<Span>();
 
   static getRootSpan(span: Span | ReadableSpan): Span | undefined {
     const root = RootSpanProcessor._rootOf.get(span);
@@ -50,6 +61,11 @@ export class RootSpanProcessor implements SpanProcessor {
           RootSpanProcessor._rootSpans.set(ctx.traceId, roots);
         }
         roots.add(span);
+        RootSpanProcessor._openRoots.add(span);
+        if (RootSpanProcessor._openRoots.size > RootSpanProcessor.MAX_TRACKED_ROOTS) {
+          const oldest = RootSpanProcessor._openRoots.values().next().value;
+          if (oldest) RootSpanProcessor._forgetRoot(oldest);
+        }
         return;
       }
 
@@ -72,11 +88,10 @@ export class RootSpanProcessor implements SpanProcessor {
       if (!roots) return;
       for (const root of roots) {
         if (root === (span as unknown) || root.spanContext().spanId === ctx.spanId) {
-          roots.delete(root);
+          RootSpanProcessor._forgetRoot(root);
           break;
         }
       }
-      if (roots.size === 0) RootSpanProcessor._rootSpans.delete(ctx.traceId);
     } catch (e) {
       NetraLogger.warn("RootSpanProcessor.onEnd: unexpected error:", e);
     }
@@ -84,12 +99,22 @@ export class RootSpanProcessor implements SpanProcessor {
 
   shutdown(): Promise<void> {
     RootSpanProcessor._rootSpans.clear();
+    RootSpanProcessor._openRoots.clear();
     RootSpanProcessor._rootOf = new WeakMap();
     return Promise.resolve();
   }
 
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  private static _forgetRoot(root: Span): void {
+    RootSpanProcessor._openRoots.delete(root);
+    const { traceId } = root.spanContext();
+    const roots = RootSpanProcessor._rootSpans.get(traceId);
+    if (!roots) return;
+    roots.delete(root);
+    if (roots.size === 0) RootSpanProcessor._rootSpans.delete(traceId);
   }
 
   private static _onlyOpenRoot(traceId: string): Span | undefined {
