@@ -40,9 +40,14 @@ const state: BaggagePolicyState = (globalState[POLICY_STATE_KEY] ??= {
   inboundIdentityNoticeLogged: false,
 });
 
+/** Lowercase, without a trailing dot, and without the brackets a URL puts around an IPv6 address. */
+function normalizeHost(host: string): string {
+  return host.toLowerCase().replace(/\.+$/, "").replace(/^\[(.*)\]$/, "$1");
+}
+
 export function configureBaggagePolicy(next: Partial<BaggagePolicy>): void {
   state.policy = {
-    propagateHosts: (next.propagateHosts ?? []).map((h) => h.toLowerCase()).filter(Boolean),
+    propagateHosts: (next.propagateHosts ?? []).map(normalizeHost).filter(Boolean),
     trustInbound: next.trustInbound === true,
   };
   state.inboundIdentityNoticeLogged = false;
@@ -110,7 +115,7 @@ function destinationHost(ctx: Context): string | undefined {
 
 export function isBaggageHostAllowed(host: string | undefined): boolean {
   if (!host || state.policy.propagateHosts.length === 0) return false;
-  const normalizedHost = host.toLowerCase().replace(/\.+$/, "");
+  const normalizedHost = normalizeHost(host);
   if (!normalizedHost) return false;
   return state.policy.propagateHosts.some(
     (entry) => normalizedHost === entry || normalizedHost.endsWith(`.${entry}`),

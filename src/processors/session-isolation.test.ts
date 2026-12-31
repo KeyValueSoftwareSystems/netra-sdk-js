@@ -11,6 +11,7 @@
  *   must not leave per-trace state behind.
  */
 import {
+  Attributes,
   context,
   defaultTextMapGetter,
   defaultTextMapSetter,
@@ -430,6 +431,24 @@ describe("session identity and baggage", () => {
           expect(injectTo("https://api.openai.com/v1").baggage).toBeUndefined();
           expect(injectOutbound().baggage).toBeUndefined();
         });
+      });
+    });
+
+    // `fetch` records an IPv6 address with brackets, `http` without.
+    it.each(["::1", "[::1]"])("sends the session to an IPv6 host listed as %s", (entry) => {
+      configureBaggagePolicy({ propagateHosts: [entry] });
+      const sentTo = (attributes: Attributes) => {
+        const client = tracer.startSpan("GET", { kind: SpanKind.CLIENT, attributes });
+        const carrier: Record<string, string> = {};
+        propagation.inject(trace.setSpan(context.active(), client), carrier, defaultTextMapSetter);
+        client.end();
+        return carrier.baggage;
+      };
+      Netra_withUser("alice", () => {
+        expect(sentTo({ "server.address": "[::1]" })).toBe("user_id=alice");
+        expect(sentTo({ "net.peer.name": "::1" })).toBe("user_id=alice");
+        expect(sentTo({ "server.address": "[::2]" })).toBeUndefined();
+        expect(sentTo({ "net.peer.name": "::1:1" })).toBeUndefined();
       });
     });
 
