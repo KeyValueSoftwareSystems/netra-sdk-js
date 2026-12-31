@@ -10,6 +10,7 @@ import {
   trace,
 } from "@opentelemetry/api";
 import { Config } from "./config";
+import { CANCELLED_ATTRIBUTE } from "./instrumentation/utils";
 import { contextWithLocalBlockedPatterns } from "./processors/localfiltering-span-processor";
 import { ActionModel, SpanAttributes, SpanType, UsageModel } from "./types";
 
@@ -184,6 +185,14 @@ export class SpanWrapper {
     if (this.span) {
       this.span.setStatus({ code: SpanStatusCode.OK });
     }
+    return this;
+  }
+
+  /** @internal The app stopped reading the stream this span covers, which is neither a success nor an error. */
+  setCancelled(): this {
+    if (this.status !== "pending") return this;
+    this.status = "cancelled";
+    this.span?.setAttribute(CANCELLED_ATTRIBUTE, true);
     return this;
   }
 

@@ -3,8 +3,9 @@
  * Handles setting OTel span attributes for LLM request/response tracing.
  */
 
-import { Span, context, type Context as OTelContext } from "@opentelemetry/api";
+import { Span, SpanStatusCode, context, type Context as OTelContext } from "@opentelemetry/api";
 import { NetraLogger } from "../netraLogger";
+import type { ResponseEnd } from "../utils/response-handler";
 import { safeStringify } from "../utils/serialization";
 import { toJson } from "./json-budget";
 import {
@@ -123,6 +124,15 @@ export function isValidChoiceIndex(index: number): boolean {
 let configuredTraceContent: boolean | undefined;
 
 /** Set by `Config`; `undefined` falls back to the environment. */
+/** Set on the span of a stream the app stopped, aborted or dropped early. Python sends the same. */
+export const CANCELLED_ATTRIBUTE = "netra.entity.cancelled";
+
+/** Records on an LLM span how its response ended. On an error, `onError` has already recorded it. */
+export function recordResponseEnd(span: Span, end: ResponseEnd): void {
+  if (end === "ok") span.setStatus({ code: SpanStatusCode.OK });
+  if (end === "cancelled") span.setAttribute(CANCELLED_ATTRIBUTE, true);
+}
+
 export function setTraceContentEnabled(enabled: boolean | undefined): void {
   configuredTraceContent = enabled;
 }

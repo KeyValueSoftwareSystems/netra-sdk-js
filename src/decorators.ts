@@ -4,11 +4,11 @@
 
 import { context, trace, Span, SpanStatusCode } from "@opentelemetry/api";
 import { Config } from "./config";
-import { isTraceContentEnabled } from "./instrumentation/utils";
+import { CANCELLED_ATTRIBUTE, isTraceContentEnabled } from "./instrumentation/utils";
 import { NetraLogger } from "./netraLogger";
 import { runWithEntity } from "./session-manager";
 import { SpanType, DecoratorOptions } from "./types";
-import { wrapResponse } from "./utils/response-handler";
+import { ResponseEnd, wrapResponse } from "./utils/response-handler";
 import { safeStringify } from "./utils/serialization";
 
 type AnyFunction = (...args: any[]) => any;
@@ -100,7 +100,10 @@ function createFunctionWrapper<T extends AnyFunction>(
     span.recordException(e);
   };
 
-  const cleanup = (span: Span) => span.end();
+  const cleanup = (span: Span, end?: ResponseEnd) => {
+    if (end === "cancelled") span.setAttribute(CANCELLED_ATTRIBUTE, true);
+    span.end();
+  };
 
   const wrapperFn = isAsync
     ? async function (this: any, ...args: any[]) {
@@ -117,7 +120,7 @@ function createFunctionWrapper<T extends AnyFunction>(
               withContext: (fn) => context.with(spanCtx, fn),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
-              finalize: () => cleanup(span),
+              finalize: (end) => cleanup(span, end),
             });
           } catch (e: any) {
             recordError(span, e);
@@ -138,7 +141,7 @@ function createFunctionWrapper<T extends AnyFunction>(
               withContext: (fn) => context.with(spanCtx, fn),
               onError: (e) => recordError(span, e),
               onSuccess: (value) => addOutputAttributes(span, value),
-              finalize: () => cleanup(span),
+              finalize: (end) => cleanup(span, end),
             });
           } catch (e: any) {
             recordError(span, e);

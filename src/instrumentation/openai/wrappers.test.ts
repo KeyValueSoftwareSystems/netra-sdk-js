@@ -490,7 +490,8 @@ describe("OpenAI instrumentation", () => {
 
       await requestClosed;
       const [span] = tracing.spans("openai.chat");
-      expect(span.status.code).toBe(SpanStatusCode.OK);
+      expect(span.status.code).toBe(SpanStatusCode.UNSET);
+      expect(span.attributes["netra.entity.cancelled"]).toBe(true);
     });
   });
 

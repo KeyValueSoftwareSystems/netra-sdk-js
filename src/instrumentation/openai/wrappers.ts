@@ -12,11 +12,13 @@ import {
   defineHidden,
   isPromise,
   modelAsDict,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
   isValidChoiceIndex,
 } from "../utils";
 import {
   isAsyncIterable,
+  ResponseEnd,
   wrapPromise,
   wrapResponse,
 } from "../../utils/response-handler";
@@ -75,6 +77,8 @@ function finalizeSpanSuccess(
 
 abstract class BaseStreamHandler {
   protected completeResponse: StreamResponse = { choices: [], model: "" };
+  /** The Responses API sends its final response in the last chunk. */
+  protected isResponseComplete = false;
   // Assigned via defineHidden in constructor (non-enumerable to avoid circular JSON)
   protected span!: Span;
   protected startTime!: number;
@@ -148,6 +152,7 @@ abstract class BaseStreamHandler {
       responseChunk?.status === "completed" ||
       responseChunk?.status === "incomplete"
     ) {
+      this.isResponseComplete = true;
       const outputs = (responseChunk.output ?? []) as Array<
         Record<string, unknown>
       >;
@@ -283,16 +288,18 @@ class AsyncStreamCollector extends BaseStreamHandler {
     this.processChunk(chunk);
   }
 
-  finish(status: "ok" | "error"): void {
-    if (status === "ok") {
-      this.finalizeSpan(SpanStatusCode.OK);
-      return;
-    }
-    // The error status and exception were already recorded by onError.
+  /** Whether the reply has ended: a choice has its finish reason, or the final response has arrived. */
+  isComplete(): boolean {
+    return this.isResponseComplete || this.completeResponse.choices.some((choice) => choice.finish_reason);
+  }
+
+  finish(end: ResponseEnd): void {
+    setResponseAttributes(this.span, this.completeResponse as Record<string, unknown>);
     this.span.setAttribute(
       "llm.response.duration",
       (Date.now() - this.startTime) / 1000,
     );
+    recordResponseEnd(this.span, end);
     this.span.end();
   }
 }
@@ -316,7 +323,8 @@ function executeStreaming(
         withContext: (fn) => context.with(spanContext, fn),
         onChunk: (chunk) => collector.collect(chunk),
         onError: (error) => recordSpanError(span, error),
-        finalize: (status) => collector.finish(status),
+        isComplete: () => collector.isComplete(),
+        finalize: (end) => collector.finish(end),
       }, { deriveAPIPromise: true });
     }
 

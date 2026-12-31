@@ -1,11 +1,23 @@
+/// <reference lib="es2021.weakref" />
 import { NetraLogger } from "../netraLogger";
+
+/**
+ * How a response ended. `cancelled`: the app stopped reading a stream, aborted
+ * it or dropped it before the reply was complete.
+ */
+export type ResponseEnd = "ok" | "error" | "cancelled";
 
 export interface ResponseCallbacks<TChunk = unknown> {
   withContext<T>(fn: () => T): T;
   onChunk?(chunk: TChunk): void;
   onError(error: unknown): void;
   onSuccess?(value: unknown): void;
-  finalize(status: "ok" | "error"): void;
+  /** Whether a finish reason has arrived, so stopping now still leaves a complete reply. */
+  isComplete?(): boolean;
+  /** The signal the app passed with the call, if any. */
+  signal?: AbortSignal;
+  /** Called once. */
+  finalize(status: ResponseEnd): void;
 }
 
 export function isAsyncIterable(
@@ -14,6 +26,14 @@ export function isAsyncIterable(
   return (
     value != null && typeof (value as any)[Symbol.asyncIterator] === "function"
   );
+}
+
+/**
+ * An iterable that is read once, as opposed to a page of a list call, which the
+ * OpenAI, Anthropic and Groq SDKs also let the app iterate.
+ */
+function isStream(value: unknown): value is AsyncIterable<unknown> {
+  return isAsyncIterable(value) && typeof (value as { getPaginatedItems?: unknown }).getPaginatedItems !== "function";
 }
 
 export function isPromise<T = unknown>(value: unknown): value is Promise<T> {
@@ -29,6 +49,22 @@ export function isPromise<T = unknown>(value: unknown): value is Promise<T> {
 export function isNativePromise<T = unknown>(value: unknown): value is Promise<T> {
   if (value == null || typeof (value as any).then !== "function") return false;
   return value instanceof Promise || Object.prototype.toString.call(value) === "[object Promise]";
+}
+
+/**
+ * The promise of another library, such as Bluebird or Q. Its work is already
+ * running, unlike that of a query builder, which has no such methods.
+ */
+function isRunningThenable(value: unknown): value is PromiseLike<unknown> {
+  const candidate = value as { isPending?: unknown; isRejected?: unknown };
+  return isPromise(value) && typeof candidate.isPending === "function" && typeof candidate.isRejected === "function";
+}
+
+/** The error of an aborted request, as `fetch`, Node and the Stainless SDKs throw it. */
+export function isAbortError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const { name, code, message } = error as { name?: unknown; code?: unknown; message?: unknown };
+  return name === "AbortError" || code === "ABORT_ERR" || message === "Request was aborted.";
 }
 
 /**
@@ -79,34 +115,28 @@ export function isMappableAPIPromise(value: unknown): value is MappableAPIPromis
 const ITERATOR_METHODS = new Set(["next", "return", "throw"]);
 
 /**
- * Ends the span of a stream the app dropped without reading to the end or
- * cancelling: once the stream object is garbage-collected, nothing can read
- * it any more, so its span is finalized. Without this the span was never
- * ended or exported and stayed in memory (JS-MEM-003).
+ * Runs the held callback once its object is garbage-collected. A stream the app
+ * dropped without reading to the end or cancelling can't be read any more, so
+ * its span is ended then. Without this the span was never ended or exported and
+ * stayed in memory (JS-MEM-003). The callback must not reach the object.
  */
-interface FinalizationRegistryLike<T> {
-  register(target: object, held: T, unregisterToken?: object): void;
-  unregister(unregisterToken: object): void;
+const dropped = new FinalizationRegistry<() => void>((onDropped) => {
+  try {
+    onDropped();
+  } catch (e) {
+    NetraLogger.debug("netra: finalizing an abandoned stream failed", e);
+  }
+});
+
+/** Calls `onDropped` when nothing can use `object` any more. */
+export function onceDropped(object: object, onDropped: () => void): void {
+  dropped.register(object, onDropped);
 }
-type FinalizationRegistryCtor = new <T>(cleanup: (held: T) => void) => FinalizationRegistryLike<T>;
-// Reached through globalThis: the project's TS lib predates ES2021 weakrefs.
-const FinalizationRegistryImpl = (globalThis as { FinalizationRegistry?: FinalizationRegistryCtor })
-  .FinalizationRegistry;
-const abandonedStreams: FinalizationRegistryLike<() => void> | undefined =
-  FinalizationRegistryImpl
-    ? new FinalizationRegistryImpl<() => void>((finalize) => {
-        try {
-          finalize();
-        } catch (e) {
-          NetraLogger.debug("netra: finalizing an abandoned stream failed", e);
-        }
-      })
-    : undefined;
 
 const NETRA_STREAM_OWNER = Symbol("netra.streamOwner");
 
 /** Make `holder` keep `target` reachable (a hidden, non-enumerable reference). */
-function keepAlive(holder: object, target: object): void {
+export function keepAlive(holder: object, target: object): void {
   try {
     Object.defineProperty(holder, NETRA_STREAM_OWNER, { value: target });
   } catch {
@@ -131,28 +161,41 @@ export function wrapAsyncIterable<T>(
   // cancel(), or garbage collection).
   const state = { settled: false };
   const unregisterToken = {};
-  const finalizeOnce = (status: "ok" | "error") => {
+  const finalizeOnce = (status: ResponseEnd) => {
     if (state.settled) return;
     state.settled = true;
-    abandonedStreams?.unregister(unregisterToken);
+    dropped.unregister(unregisterToken);
     try {
       callbacks.finalize(status);
     } catch (e) {
       NetraLogger.error("netra: finalize callback error", e);
     }
   };
-  const safeOnChunk = (chunk: T) => {
+  /** The app stopped before the end of the stream. */
+  const stopped = () => finalizeOnce(callbacks.isComplete?.() ? "ok" : "cancelled");
+  /** The stream ended by itself. The streams of the OpenAI SDK also do that when they are aborted. */
+  const ended = () => {
+    const { controller } = source as { controller?: { signal?: AbortSignal } };
+    if (callbacks.signal?.aborted || controller?.signal?.aborted) stopped();
+    else finalizeOnce("ok");
+  };
+  const failed = (error: unknown) => {
+    if (callbacks.signal?.aborted || isAbortError(error)) return stopped();
+    // Reading on after an error must not record it on an ended span.
+    if (!state.settled) {
+      try {
+        callbacks.onError(error);
+      } catch {
+        NetraLogger.error("netra: onError callback error", error);
+      }
+    }
+    finalizeOnce("error");
+  };
+  const received = (chunk: T) => {
     try {
       callbacks.onChunk?.(chunk);
     } catch (e) {
       NetraLogger.error("netra: onChunk callback error", e);
-    }
-  };
-  const safeOnError = (e: unknown) => {
-    try {
-      callbacks.onError(e);
-    } catch {
-      NetraLogger.error("netra: onError callback error", e);
     }
   };
 
@@ -164,35 +207,16 @@ export function wrapAsyncIterable<T>(
    */
   function createWrappedIterator(owner?: object): AsyncIterator<T> {
     const iterator = source[Symbol.asyncIterator]();
-    let done = false;
-
-    const safeFinalize = (status: "ok" | "error") => {
-      if (done) return;
-      done = true;
-      finalizeOnce(status);
-    };
 
     const wrapped: AsyncIterator<T> = {
       async next(value?: any) {
         try {
           const result = await callbacks.withContext(() => iterator.next(value));
-          if (!result.done) {
-            try {
-              callbacks.onChunk?.(result.value);
-            } catch (e) {
-              NetraLogger.error("netra: onChunk callback error", e);
-            }
-          } else {
-            safeFinalize("ok");
-          }
+          if (result.done) ended();
+          else received(result.value);
           return result;
-        } catch (e: any) {
-          try {
-            callbacks.onError(e);
-          } catch {
-            NetraLogger.error("netra: onError callback error", e);
-          }
-          safeFinalize("error");
+        } catch (e) {
+          failed(e);
           throw e;
         }
       },
@@ -201,15 +225,10 @@ export function wrapAsyncIterable<T>(
           const result = await callbacks.withContext(
             () => iterator.return?.(value) ?? { done: true as const, value },
           );
-          safeFinalize("ok");
+          stopped();
           return result;
-        } catch (e: any) {
-          try {
-            callbacks.onError(e);
-          } catch {
-            NetraLogger.error("netra: onError callback error", e);
-          }
-          safeFinalize("error");
+        } catch (e) {
+          failed(e);
           throw e;
         }
       },
@@ -219,21 +238,34 @@ export function wrapAsyncIterable<T>(
             if (iterator.throw) return iterator.throw(e);
             throw e;
           });
-          if (result.done) safeFinalize("ok");
+          if (result.done) stopped();
           return result;
         } catch (err) {
-          try {
-            callbacks.onError(err);
-          } catch {
-            NetraLogger.error("netra: onError callback error", err);
-          }
-          safeFinalize("error");
+          failed(err);
           throw err;
         }
       },
     };
     if (owner) keepAlive(wrapped, owner);
     return wrapped;
+  }
+
+  /** The same stream as a new ReadableStream, whose chunks pass through the wrapped iterator. */
+  function createObservedStream(owner: object): ReadableStream<T> {
+    const iterator = createWrappedIterator(owner);
+    return new ReadableStream<T>(
+      {
+        async pull(controller) {
+          const { done, value } = await iterator.next();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+        async cancel(reason) {
+          await iterator.return?.(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
   }
 
   let directIterator: AsyncIterator<T> | null = null;
@@ -255,12 +287,11 @@ export function wrapAsyncIterable<T>(
           return async (...args: any[]) => {
             try {
               const result = await callbacks.withContext(() => value.apply(r, args));
-              if (result?.done) finalizeOnce("ok");
-              else safeOnChunk(result?.value);
+              if (result?.done) ended();
+              else received(result?.value);
               return result;
             } catch (e) {
-              safeOnError(e);
-              finalizeOnce("error");
+              failed(e);
               throw e;
             }
           };
@@ -270,7 +301,7 @@ export function wrapAsyncIterable<T>(
             try {
               return await value.apply(r, args);
             } finally {
-              finalizeOnce("ok");
+              stopped();
             }
           };
         }
@@ -296,9 +327,23 @@ export function wrapAsyncIterable<T>(
           try {
             return await (target as any).cancel(...args);
           } finally {
-            finalizeOnce("ok");
+            stopped();
           }
         };
+      }
+      if (prop === "tee" && typeof (target as any).tee === "function") {
+        return () => {
+          const branches = (target as any).tee() as AsyncIterable<T>[];
+          // From now on the branches end the span.
+          dropped.unregister(unregisterToken);
+          return wrapBranches(branches, { ...callbacks, finalize: finalizeOnce });
+        };
+      }
+      if ((prop === "pipeTo" || prop === "pipeThrough") && typeof (target as any)[prop] === "function") {
+        return (...args: any[]) => (createObservedStream(receiver) as any)[prop](...args);
+      }
+      if (prop === "values" && typeof (target as any).values === "function") {
+        return () => createObservedStream(receiver).values();
       }
       if (typeof prop === "string" && ITERATOR_METHODS.has(prop)) {
         if (!directIterator) directIterator = createWrappedIterator();
@@ -315,14 +360,41 @@ export function wrapAsyncIterable<T>(
       return value;
     },
   });
-  abandonedStreams?.register(proxy, () => finalizeOnce("ok"), unregisterToken);
+  dropped.register(proxy, stopped, unregisterToken);
   return proxy;
+}
+
+/**
+ * The two streams of `tee()`. Each chunk is recorded once, by the branch that
+ * reads it first. The span ends when one branch reaches the end, or when the
+ * app has stopped reading both.
+ */
+function wrapBranches<T>(branches: AsyncIterable<T>[], callbacks: ResponseCallbacks<T>): any[] {
+  let recorded = 0;
+  let reading = branches.length;
+  return branches.map((branch) => {
+    let read = 0;
+    return wrapAsyncIterable(branch, {
+      ...callbacks,
+      onChunk: (chunk) => {
+        if (++read <= recorded) return;
+        recorded = read;
+        callbacks.onChunk?.(chunk);
+      },
+      // The other branch may still bring the rest, such as the token counts.
+      isComplete: () => false,
+      finalize: (status) => {
+        if (status !== "cancelled") callbacks.finalize(status);
+        else if (--reading === 0) callbacks.finalize(callbacks.isComplete?.() ? "ok" : "cancelled");
+      },
+    });
+  });
 }
 
 // Built outside wrapPromise so the stream finalizer's closure cannot reach the wrapped stream.
 function onceFinalizer(callbacks: ResponseCallbacks) {
   const state = { done: false };
-  const finalize = (status: "ok" | "error") => {
+  const finalize = (status: ResponseEnd) => {
     if (state.done) return;
     state.done = true;
     try {
@@ -332,6 +404,42 @@ function onceFinalizer(callbacks: ResponseCallbacks) {
     }
   };
   return { state, finalize };
+}
+
+/**
+ * The transform for `_thenUnwrap`. The promise holds it until the body is
+ * parsed, so once it is garbage-collected nobody has read the response. Built
+ * outside wrapPromise so that `onDropped` cannot reach it.
+ */
+function droppableTransform(onValue: (value: unknown) => unknown, onDropped: () => void) {
+  const transform = (value: unknown) => onValue(value);
+  onceDropped(transform, onDropped);
+  return transform;
+}
+
+/**
+ * Calls `onRaw` when the app takes the raw response with `.asResponse()`.
+ * `.withResponse()` calls that method as well, but also parses the body.
+ */
+function observeRawResponse(promise: APIPromiseLike, onRaw: () => void): void {
+  const { asResponse, withResponse } = promise as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  if (typeof asResponse !== "function" || typeof withResponse !== "function") return;
+  let parsing = false;
+  const define = (name: string, value: unknown) =>
+    Object.defineProperty(promise, name, { value, configurable: true, writable: true });
+  define("withResponse", (...args: unknown[]) => {
+    parsing = true;
+    try {
+      return withResponse.apply(promise, args);
+    } finally {
+      parsing = false;
+    }
+  });
+  define("asResponse", (...args: unknown[]) => {
+    const response = asResponse.apply(promise, args);
+    if (!parsing) response.then(onRaw, () => {});
+    return response;
+  });
 }
 
 /**
@@ -371,8 +479,17 @@ export function wrapPromise<T>(
     }
   }
 
+  // For a promise derived with `_thenUnwrap`: what is known about a response nobody has read.
+  let isRead = false;
+  let isDropped = false;
+  let isStreaming = false;
+  function endUnread() {
+    if (isStreaming && isDropped && !isRead) safeFinalize("cancelled");
+  }
+
   function onDerivedValue(value: unknown): unknown {
-    if (isAsyncIterable(value)) {
+    isRead = true;
+    if (isStream(value)) {
       return wrapAsyncIterable(value, { ...callbacks, finalize: safeFinalize });
     }
     if (!finalizeState.done) {
@@ -389,11 +506,21 @@ export function wrapPromise<T>(
 
   if (options?.deriveAPIPromise && isAPIPromise(promise)) {
     // Failures are seen on the raw response promise, which never reads the body.
-    promise.responsePromise.then(
-      (props: any) => observeJSONBody(props?.response),
-      onResponseError,
+    promise.responsePromise.then((props: any) => {
+      isStreaming = !observeJSONBody(props?.response);
+      endUnread();
+    }, onResponseError);
+    const derived = promise._thenUnwrap(
+      droppableTransform(onDerivedValue, () => {
+        isDropped = true;
+        endUnread();
+      }),
     );
-    return promise._thenUnwrap(onDerivedValue);
+    // The app reads the raw bytes itself and nothing more can be observed.
+    observeRawResponse(derived, () => {
+      if (isStreaming) safeFinalize("ok");
+    });
+    return derived;
   }
 
   if (options?.deriveAPIPromise && isMappableAPIPromise(promise)) {
@@ -405,13 +532,14 @@ export function wrapPromise<T>(
   // Read a copy of a JSON body so the span ends when the response arrives,
   // even if the caller reads the result late or never. The caller's own body
   // is left unread. This runs before any caller handler on the response
-  // promise, so the body is still unused when it is cloned.
-  function observeJSONBody(response: any) {
+  // promise, so the body is still unused when it is cloned. Returns whether it
+  // is a JSON body.
+  function observeJSONBody(response: any): boolean {
+    const contentType = String(response?.headers?.get?.("content-type") ?? "");
+    if (typeof response?.clone !== "function" || !contentType.includes("json")) {
+      return false;
+    }
     try {
-      const contentType = String(response?.headers?.get?.("content-type") ?? "");
-      if (typeof response?.clone !== "function" || !contentType.includes("json")) {
-        return;
-      }
       response
         .clone()
         .json()
@@ -432,6 +560,7 @@ export function wrapPromise<T>(
     } catch (e) {
       NetraLogger.debug("netra: could not read a copy of the response body", e);
     }
+    return true;
   }
 
   // The stream the promise resolved to, and its wrapper, for `.withResponse()`.
@@ -440,7 +569,7 @@ export function wrapPromise<T>(
   const instrumentedPromise = (async () => {
     try {
       const value = await promise;
-      if (isAsyncIterable(value)) {
+      if (isStream(value)) {
         rawStream = value;
         wrappedStream = wrapAsyncIterable(value as any, { ...callbacks, finalize: safeFinalize });
         return wrappedStream;
@@ -503,7 +632,7 @@ export function wrapPromise<T>(
           const response = await original.asResponse(...args);
           instrumentedPromise.then(
             (value) => {
-              if (isAsyncIterable(value)) safeFinalize("ok");
+              if (isStream(value)) safeFinalize("ok");
             },
             () => {},
           );
@@ -525,8 +654,9 @@ export function wrapPromise<T>(
 
 /**
  * Unified response dispatcher. Detects response type and delegates:
+ * - Promise -> wrapPromise (which handles Promise<AsyncIterable> internally).
+ *   First, because a promise can be iterable too, such as OpenAI's page promise
  * - AsyncIterable -> wrapAsyncIterable
- * - Promise -> wrapPromise (which handles Promise<AsyncIterable> internally)
  * - Sync value -> onSuccess + finalize immediately
  */
 export function wrapResponse<T>(
@@ -534,35 +664,62 @@ export function wrapResponse<T>(
   callbacks: ResponseCallbacks,
   options?: WrapOptions,
 ): T {
-  if (isAsyncIterable(response)) {
-    return wrapAsyncIterable(response as any, callbacks) as T;
+  if (isNativePromise(response)) {
+    // A subclass keeps its own methods.
+    const isPlain = Object.getPrototypeOf(response) === Promise.prototype;
+    return wrapPromise(response as any, callbacks, options ?? (isPlain ? undefined : { preserveOriginal: response })) as T;
   }
 
-  if (isNativePromise(response)) {
-    return wrapPromise(response as any, callbacks, options) as T;
+  if (isRunningThenable(response)) {
+    return wrapRunningThenable(response, callbacks) as T;
   }
 
   if (isPromise(response)) {
     // A lazy thenable: awaiting it would run it early, outside the caller's
     // control (for example outside a database transaction). Hand it back
     // untouched; the span ends now, without an output (JS-SEC-010).
-    try {
-      callbacks.finalize("ok");
-    } catch (e) {
-      NetraLogger.error("netra: finalize callback error", e);
-    }
+    settle(callbacks, "ok");
     return response;
   }
 
+  if (isStream(response)) {
+    return wrapAsyncIterable(response, callbacks) as T;
+  }
+
+  settle(callbacks, "ok", { value: response });
+  return response;
+}
+
+/** Record a result, if there is one, and end the span. */
+function settle(callbacks: ResponseCallbacks, status: ResponseEnd, result?: { value: unknown }): void {
   try {
-    callbacks.onSuccess?.(response);
+    if (result) callbacks.onSuccess?.(result.value);
   } catch (e) {
     NetraLogger.error("netra: onSuccess callback error", e);
   }
   try {
-    callbacks.finalize("ok");
+    callbacks.finalize(status);
   } catch (e) {
     NetraLogger.error("netra: finalize callback error", e);
   }
-  return response;
+}
+
+/** The app gets the promise that `then` returns, so it is one of the same library, which also reports it when unhandled. */
+function wrapRunningThenable(promise: PromiseLike<unknown>, callbacks: ResponseCallbacks): PromiseLike<unknown> {
+  return promise.then(
+    (value) => {
+      if (isStream(value)) return wrapAsyncIterable(value, callbacks);
+      settle(callbacks, "ok", { value });
+      return value;
+    },
+    (error) => {
+      try {
+        callbacks.onError(error);
+      } catch {
+        NetraLogger.error("netra: onError callback error", error);
+      }
+      settle(callbacks, "error");
+      throw error;
+    },
+  );
 }

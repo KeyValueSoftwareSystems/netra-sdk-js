@@ -133,7 +133,7 @@ describe("wrapAsyncIterable garbage-collection finalizer", () => {
       wrapAsyncIterable(chunks(), cb);
     })();
     for (let i = 0; i < 20 && events.length === 0; i++) await collect();
-    expect(events).toEqual(["finalize ok"]);
+    expect(events).toEqual(["finalize cancelled"]);
   });
 
   it("ends the span of a stream from a wrapped promise that the app drops", async () => {
@@ -142,7 +142,7 @@ describe("wrapAsyncIterable garbage-collection finalizer", () => {
       await wrapPromise(Promise.resolve(chunks()), cb);
     })();
     for (let i = 0; i < 20 && events.length === 0; i++) await collect();
-    expect(events).toEqual(["finalize ok"]);
+    expect(events).toEqual(["finalize cancelled"]);
   });
 
   it("ends the span of a dropped stream when the SDK promise is preserved", async () => {
@@ -155,7 +155,7 @@ describe("wrapAsyncIterable garbage-collection finalizer", () => {
       await wrapPromise(sdkPromise, cb, { preserveOriginal: sdkPromise });
     })();
     for (let i = 0; i < 20 && events.length === 0; i++) await collect();
-    expect(events).toEqual(["finalize ok"]);
+    expect(events).toEqual(["finalize cancelled"]);
   });
 });
 

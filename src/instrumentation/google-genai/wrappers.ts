@@ -24,6 +24,7 @@ import { wrapResponse } from "../../utils/response-handler";
 import {
   createSuppressedContext,
   modelAsDict,
+  recordResponseEnd,
   shouldSuppressInstrumentation,
   isTraceContentEnabled,
 } from "../utils";
@@ -226,7 +227,9 @@ function streamWrapperFactory(
                   });
                   span.recordException(error as Error);
                 },
-                finalize: (status) => {
+                isComplete: () => accumulated.candidates?.[0]?.finishReason !== undefined,
+                signal: (params.config as { abortSignal?: AbortSignal } | undefined)?.abortSignal,
+                finalize: (end) => {
                   try {
                     const endTime = Date.now();
                     const syntheticResponse =
@@ -239,9 +242,7 @@ function streamWrapperFactory(
                   } catch (e) {
                     NetraLogger.error(`${LOG_PREFIX}: stream finalize error`, e);
                   }
-                  if (status === "ok") {
-                    span.setStatus({ code: SpanStatusCode.OK });
-                  }
+                  recordResponseEnd(span, end);
                   span.end();
                 },
               },

@@ -1,6 +1,8 @@
-import { Span, SpanStatusCode } from "@opentelemetry/api";
+import { Span } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
+import type { ResponseEnd } from "../../utils/response-handler";
 import {
+  recordResponseEnd,
   setRequestAttributes as setBaseRequestAttributes,
   setResponseAttributes as setBaseResponseAttributes,
 } from "../utils";
@@ -136,7 +138,7 @@ export function finalizeStreamSpan(
   span: Span,
   completeResponse: Record<string, any>,
   startTime: number,
-  code: SpanStatusCode,
+  end: ResponseEnd,
 ): void {
   try {
     const endTime = Date.now();
@@ -149,7 +151,7 @@ export function finalizeStreamSpan(
     });
 
     span.setAttribute("llm.response.duration", (endTime - startTime) / 1000);
-    span.setStatus({ code });
+    recordResponseEnd(span, end);
   } catch (e) {
     NetraLogger.error(
       "netra.instrumentation.anthropic: finalizeStreamSpan error",
