@@ -8,6 +8,7 @@ import {
   Tracer,
 } from "@opentelemetry/api";
 import { NetraLogger } from "../../netraLogger";
+import { markStreamRead } from "../../processors/anthropic-sdk-usage-processor";
 import { wrapResponse } from "../../utils/response-handler";
 import { safeStringify } from "../../utils/serialization";
 import { SpanAttributes } from "../span-attributes";
@@ -449,8 +450,10 @@ function anthropicWrapper(
               response,
               {
                 withContext: (fn) => context.with(spanContext, fn),
-                onChunk: (chunk) =>
-                  processStreamChunk(completeResponse, chunk, span),
+                onChunk: (chunk) => {
+                  markStreamRead(span);
+                  processStreamChunk(completeResponse, chunk, span);
+                },
                 onError: (error) => {
                   NetraLogger.error("netra.instrumentation.anthropic:", error);
                   span.setStatus({
