@@ -5,6 +5,7 @@ import OpenAI from "openai";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SpanWrapper } from "../span-wrapper";
+import { classifyName } from "../utils/secret-names";
 import { NetraOpenAIInstrumentor } from "../instrumentation/openai";
 import { ScrubbingSpanProcessor } from "./scrubbing-span-processor";
 import { SerializationSpanProcessor } from "./serialization-span-processor";
@@ -41,7 +42,9 @@ const everywhere = (value: unknown) => ({ attribute: value, event: value, input:
 
 // C-AC16
 describe("scrubbing by name", () => {
-  it.each(["key", "token", "stripe_key", "ssh_key", "openai.key", "github_token", "accessToken", "dbPassword", "client_secret", "auth", "auth.sort_key", "passwords"])(
+  it.each(["key", "token", "stripe_key", "ssh_key", "openai.key", "github_token", "accessToken", "dbPassword", "client_secret", "auth", "auth.sort_key", "passwords",
+    "password1", "db.password2", "api_key1", "OPENAI_KEY2", "oauth", "oauth_verifier", "oauth2", "authcode", "passwordhash", "privatekeypem", "clientsecrets", "setcookie", "access_tokens2",
+  ])(
     "hides the value of %s",
     (name) => expect(record(name, "abc")).toEqual(everywhere(HIDDEN)),
   );
@@ -49,7 +52,22 @@ describe("scrubbing by name", () => {
   it.each([
     "author", "keyword", "sort_key", "next_page_token", "monkey", "netra.span.type",
     "primary_key", "answer_key", "db.row_key", "token_type", "code", "sig", "pass", "monkeys",
+    "secretary", "sort_key1", "tokenizer", "authority", "keyboard2",
   ])("keeps the value of %s", (name) => expect(record(name, "abc")).toEqual(everywhere("abc")));
+});
+
+it.each([
+  ["capital letters", "A".repeat(100_000)],
+  ["digits before a letter", `${"1".repeat(100_000)}a`],
+  ["capital and lower-case letters", "Ab".repeat(50_000)],
+  ["separators", "_".repeat(100_000)],
+  ["the word tokens", "tokens".repeat(16_000)],
+])("a key of 100,000 characters with %s is handled quickly", (_label, key) => {
+  classifyName(key.slice(0, 100)); // compiles the patterns
+  const start = process.cpuUsage();
+  classifyName(key);
+  const { user, system } = process.cpuUsage(start);
+  expect((user + system) / 1000).toBeLessThan(200);
 });
 
 // C-AC17
