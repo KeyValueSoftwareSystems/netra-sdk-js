@@ -63,6 +63,21 @@ describe("with traceContent: true", () => {
     expect(events("setters").reserved).toEqual({ "gen_ai.prompt": WORD, note: "kept" });
   });
 
+  it("credentials in the Vercel AI SDK's request headers are hidden, other headers are not", () => {
+    const headers = Object.entries(attributes("vercel")).filter(([key]) => key.startsWith("ai.request.headers."));
+    expect(Object.fromEntries(headers)).toEqual({
+      "ai.request.headers.authorization": "[REDACTED]",
+      "ai.request.headers.x-api-key": "[REDACTED]",
+      "ai.request.headers.Cookie": "[REDACTED]",
+      "ai.request.headers.x-trace": "t1",
+      "ai.request.headers.user-agent": "ua",
+    });
+  });
+
+  it("a trace is marked as having an LLM call when the model has no name", () => {
+    expect(attributes("unnamed-model-root")["netra.trace.llm.call"]).toBe(true);
+  });
+
   // AC-21
   it("tool definitions keep description and schema, without credentials", () => {
     const definitions = {

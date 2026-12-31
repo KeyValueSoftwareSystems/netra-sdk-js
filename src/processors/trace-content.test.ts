@@ -232,6 +232,12 @@ describe("tool definitions (JS-SEC-005)", () => {
         environment: { type: "container_auto", network_policy: { ...policy, domain_secrets } },
         accessTokens: ["s2"],
         db_passwords: { main: "s3" },
+        api_keys: ["s4"],
+        apiKeys: ["s5"],
+        aws_access_keys: ["s6"],
+        secretKeys: ["s7"],
+        "private-keys": ["s8"],
+        keys: ["id"],
       },
     ]);
     expect(tool).toEqual({
@@ -239,6 +245,12 @@ describe("tool definitions (JS-SEC-005)", () => {
       environment: { type: "container_auto", network_policy: { ...policy, domain_secrets: REDACTED } },
       accessTokens: REDACTED,
       db_passwords: REDACTED,
+      api_keys: REDACTED,
+      apiKeys: REDACTED,
+      aws_access_keys: REDACTED,
+      secretKeys: REDACTED,
+      "private-keys": REDACTED,
+      keys: ["id"],
     });
   });
 

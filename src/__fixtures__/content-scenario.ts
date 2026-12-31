@@ -141,6 +141,20 @@ export async function recordContent(): Promise<void> {
       })
       .end();
 
+    // Request headers as the Vercel AI SDK writes them: at the start, or later.
+    tracer
+      .startSpan("vercel", {
+        attributes: { "ai.request.headers.authorization": "Bearer HEADERSECRET", "ai.request.headers.x-trace": "t1" },
+      })
+      .setAttribute("ai.request.headers.x-api-key", "HEADERSECRET")
+      .setAttributes({ "ai.request.headers.Cookie": "HEADERSECRET", "ai.request.headers.user-agent": "ua" })
+      .end();
+
+    // Traceloop's LangChain handler passes undefined when it finds no model name.
+    await Netra.startActiveSpan("unnamed-model-root", async () => {
+      tracer.startSpan("unnamed-model").setAttributes({ "gen_ai.request.model": undefined }).end();
+    });
+
     const failing = workflow(async function failing() {
       throw new Error("lookup failed");
     });

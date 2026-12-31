@@ -234,7 +234,7 @@ With `Netra.init({ traceContent: false })` or `NETRA_TRACE_CONTENT=false`, Netra
 |---|---|
 | Prompts, replies, instructions, reasoning text | Model, token counts, cost, timings, finish reasons, ids |
 | Inputs and outputs of decorated functions, LangGraph graphs and nodes | Function, agent, graph and tool names |
-| Tool-call arguments and results, MCP data, OpenAI Agents custom span data | Tool definitions, with credentials hidden, and stop sequences |
+| Tool-call arguments and results, MCP data, OpenAI Agents custom span data | Tool definitions, with credentials hidden (except Together AI's, which its integration leaves out), and stop sequences |
 | Values passed to `setInput`, `setOutput`, `setRootInput`, `setRootOutput`, `addConversation`, `setPrompt`, `setNegativePrompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content |
 | SQL text and SQL parameters | Database system, name, operation and row count |
 | URL query strings | HTTP method, status, host and path. **Private values in the path are still sent** |
@@ -245,7 +245,7 @@ With `Netra.init({ traceContent: false })` or `NETRA_TRACE_CONTENT=false`, Netra
 - **Evaluations and simulations** always send a task's output to Netra, because that is their purpose.
 - **Other exporters:** if your app adds its own OpenTelemetry exporter before `Netra.init()`, that exporter may still receive content. Netra warns once when it finds one.
 
-With content tracing on or off, credentials in tool definitions are recorded as `[REDACTED]`, and `user:pass@` and secret parameters in URLs (such as `api_key`, `token`, `code` and `sig`) as `REDACTED`.
+With content tracing on or off, credentials in tool definitions and in the Vercel AI SDK's recorded request headers become `[REDACTED]`, and `user:pass@` and secret parameters in URLs (such as `api_key`, `token`, `code` and `sig`) become `REDACTED`.
 
 ## 🔄 Custom Span Tracking
 

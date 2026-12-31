@@ -3,6 +3,7 @@ import { ReadableSpan, SpanProcessor, TimedEvent } from "@opentelemetry/sdk-trac
 import { buildMessages, toolCallEntry } from "../instrumentation/message-builder";
 import { isTraceContentEnabled, REDACTED, redactToolSecrets, sanitizeToolsForTrace } from "../instrumentation/utils";
 import { NetraLogger } from "../netraLogger";
+import { isSecretName } from "../utils/secret-names";
 
 // Failsafe for third-party instrumentations (e.g. Traceloop) that still emit indexed
 // gen_ai.prompt(s).N.* / gen_ai.completion(s).N.* keys. Those keys are folded into the
@@ -85,6 +86,8 @@ const URL_KEYS = new Set<string>(["http.url", "http.target", "url.full"]);
 const GEN_AI_TOOL_DEFINITIONS = "gen_ai.tool.definitions";
 // Together AI's tool schemas, as Traceloop records them.
 const _TOOL_ARGUMENTS_RE = /^llm\.request\.functions\.\d+\.arguments$/;
+// The headers of a model call, as the Vercel AI SDK records them.
+const AI_SDK_HEADER_PREFIX = "ai.request.headers.";
 const CONTENT_PLACEHOLDERS: Readonly<Record<string, string>> = {
   input: "",
   output: "",
@@ -119,8 +122,11 @@ function eventAttributesWithoutContent(name: string, attrs: Attributes): Attribu
   return kept;
 }
 
-/** Hides the credentials in tool definitions, with content tracing on or off (JS-SEC-005). */
-function withoutToolSecrets(key: string, value: AttributeValue): AttributeValue {
+/** Hides the credentials in tool definitions and request headers, with content tracing on or off (JS-SEC-005). */
+function withoutSecrets(key: string, value: AttributeValue): AttributeValue {
+  if (key.startsWith(AI_SDK_HEADER_PREFIX)) {
+    return isSecretName(key.slice(AI_SDK_HEADER_PREFIX.length)) ? REDACTED : value;
+  }
   const holdsTools = key === GEN_AI_TOOL_DEFINITIONS || _TOOL_ARGUMENTS_RE.test(key);
   return holdsTools && typeof value === "string" ? redactToolJson(key, value) : value;
 }
@@ -144,7 +150,7 @@ export function gateContentAttributes(
   for (const [key, value] of Object.entries(attrs)) {
     let safe = value;
     if (!contentEnabled) safe = withoutContent(key, value) ?? CONTENT_PLACEHOLDERS[key];
-    if (safe !== undefined) safe = withoutToolSecrets(key, safe);
+    if (safe !== undefined) safe = withoutSecrets(key, safe);
     if (safe === value) continue;
     out ??= { ...attrs };
     if (safe === undefined) delete out[key];
@@ -348,8 +354,10 @@ export class SpanIOProcessor implements SpanProcessor {
       // Priority 0: traceContent disabled → content never reaches the span. Outside the
       // try, whose fallback writes the value as it is.
       const allowed = this._contentEnabled() ? rawValue : withoutContent(key, rawValue);
-      if (allowed === undefined) return span;
-      const value = withoutToolSecrets(key, allowed);
+      // Libraries also pass undefined, such as Traceloop for a model without a name. That is not content,
+      // and the key must stay: it marks the trace as having an LLM call.
+      if (allowed === undefined && (rawValue !== undefined || isContentAttributeKey(key))) return span;
+      const value = withoutSecrets(key, allowed as AttributeValue);
       try {
         // Priority 1: netra.root.input/output (setRootInput/setRootOutput)
         if (key === NETRA_ROOT_INPUT) {

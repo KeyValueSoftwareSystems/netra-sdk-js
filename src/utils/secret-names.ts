@@ -102,7 +102,9 @@ function redactParameters(parameters: string): string {
       let start = 0;
       for (const piece of part.split(/[?#]/)) {
         const equals = piece.indexOf("=");
-        if (equals >= 0 && equals < piece.length - 1 && isSecretName(decodeParameterName(piece.slice(0, equals)))) {
+        // The value may itself start with `?` or `#`, so look for one in the whole part.
+        const hasValue = equals >= 0 && start + equals + 1 < part.length;
+        if (hasValue && isSecretName(decodeParameterName(piece.slice(0, equals)))) {
           return `${part.slice(0, start + equals)}=${REDACTED_VALUE}`;
         }
         start += piece.length + 1;

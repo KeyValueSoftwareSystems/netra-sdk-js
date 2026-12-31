@@ -37,6 +37,9 @@ describe("redactUrlSecrets", () => {
     ["https://h/p?api%5Fkey%ZZ=X&api%5Fkey=%ZZ", "https://h/p?api%5Fkey%ZZ=X&api%5Fkey=REDACTED"],
     ["https://h/p?%74oken%=X", "https://h/p?%74oken%=X"],
     ["https://h/p?+token+=X", "https://h/p?+token+=REDACTED"],
+    ["/p?token=?SECRET", "/p?token=REDACTED"],
+    ["/p?token=#SECRET&q=1", "/p?token=REDACTED&q=1"],
+    ["/p?a=1?token=?SECRET", "/p?a=1?token=REDACTED"],
   ])("%s", (url, expected) => {
     expect(redactUrlSecrets(url)).toBe(expected);
   });
@@ -46,6 +49,7 @@ describe("redactUrlSecrets", () => {
     "https://h/p@v2/user:name?mail=a@b.c",
     "//cdn@host/path",
     "https://h/p?token=",
+    "https://h/p?a=1?token=&b=?x",
     "https://h",
     "/",
     "",
