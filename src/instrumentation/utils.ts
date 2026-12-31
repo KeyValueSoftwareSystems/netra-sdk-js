@@ -422,7 +422,11 @@ const SECRET_KEY_SUFFIXES = [
   "privatekey",
   "credential",
   "credentials",
+  "secrets",
+  "passwords",
 ];
+// `max_tokens`, `maxTokens` and `MAX_TOKENS`, but not `minio_tokens`.
+const TOKEN_LIMIT_KEY = /^(max|min|MAX|MIN)([-_]|(?=[A-Z]))/;
 // Only the origin of these is kept: path and query often carry secrets.
 const URL_KEY_SUFFIXES = ["url", "uri", "endpoint"];
 export const REDACTED = "[REDACTED]";
@@ -431,8 +435,10 @@ function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[-_]/g, "");
 }
 
-function isSecretToolKey(key: string): boolean {
+function isSecretToolKey(key: string, value: unknown): boolean {
   const k = normalizeKey(key);
+  // A plural is a list of credentials or a count, such as `max_tokens` and `budget_tokens`.
+  if (k.endsWith("tokens")) return typeof value !== "number" && !TOKEN_LIMIT_KEY.test(key);
   return SECRET_KEY_SUFFIXES.some((suffix) => k.endsWith(suffix));
 }
 
@@ -469,7 +475,7 @@ function redactSecrets(
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
       if (keysAreSchemaNames && v !== null && typeof v === "object") {
         out[k] = redactSecrets(v, depth + 1, path);
-      } else if (isSecretToolKey(k) && v !== undefined && v !== null) {
+      } else if (isSecretToolKey(k, v) && v !== undefined && v !== null) {
         out[k] = REDACTED;
       } else if (isUrlToolKey(k) && typeof v === "string") {
         out[k] = urlOrigin(v);

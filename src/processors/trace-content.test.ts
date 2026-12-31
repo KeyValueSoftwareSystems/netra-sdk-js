@@ -221,6 +221,40 @@ describe("tool definitions (JS-SEC-005)", () => {
     ]);
   });
 
+  // The shape of a shell or container tool in the OpenAI Responses API.
+  it.each(["true", "false"])("redacts domain_secrets and other plurals, content tracing %s", (traceContent) => {
+    vi.stubEnv("TRACELOOP_TRACE_CONTENT", traceContent);
+    const policy = { type: "allowlist", allowed_domains: ["api.example"] };
+    const domain_secrets = [{ domain: "api.example", name: "KEY", value: "s1" }];
+    const [tool] = sanitizeToolsForTrace([
+      {
+        type: "shell",
+        environment: { type: "container_auto", network_policy: { ...policy, domain_secrets } },
+        accessTokens: ["s2"],
+        db_passwords: { main: "s3" },
+      },
+    ]);
+    expect(tool).toEqual({
+      type: "shell",
+      environment: { type: "container_auto", network_policy: { ...policy, domain_secrets: REDACTED } },
+      accessTokens: REDACTED,
+      db_passwords: REDACTED,
+    });
+  });
+
+  it("keeps token counts", () => {
+    const tool = {
+      type: "web_fetch",
+      max_content_tokens: 5000,
+      maxTokens: "inf",
+      MAX_TOKENS: "4096",
+      min_tokens: null,
+      budget_tokens: 1024,
+      config: { total_tokens: 7, max_output_tokens: { default: 100 } },
+    };
+    expect(sanitizeToolsForTrace([tool])).toEqual([tool]);
+  });
+
   it("redacts nested and differently-cased secret keys and survives cycles", () => {
     vi.stubEnv("TRACELOOP_TRACE_CONTENT", "true");
     const tool: any = {
