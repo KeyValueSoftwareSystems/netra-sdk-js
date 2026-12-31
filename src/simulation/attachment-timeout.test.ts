@@ -2,7 +2,11 @@
  * `NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT` covers a whole download. The setting is
  * read once per process, so these tests have a file of their own.
  */
+import { execFile } from "node:child_process";
 import dns from "node:dns";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { closeServers, redirect, SeenRequest, sendJson, serve } from "../__fixtures__/local-server";
@@ -42,16 +46,49 @@ async function runWithAttachments(...downloadUrls: string[]) {
 }
 
 describe("attachment time limit", () => {
-    it("stops a file that arrives a byte at a time", async () => {
+    it("stops a file that arrives a byte at a time, and closes its connection", async () => {
+        let closed: () => void = () => {};
+        const connectionClosed = new Promise<void>((resolve) => (closed = resolve));
         const files = await serve((_request, res) => {
             const drip = setInterval(() => res.write("x"), 50);
-            res.on("close", () => clearInterval(drip));
+            res.on("close", () => {
+                clearInterval(drip);
+                closed();
+            });
         });
         const { error, ms } = await runWithAttachments(`${files.url}/a`);
         expect(error).toContain("timed out after 0.4s");
         expect(error).toContain("NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT");
         expect(ms).toBeLessThan(2000);
+        await connectionClosed;
     }, 4000);
+
+    it("keeps no timer after a successful download, so the process can exit", async () => {
+        const files = await serve((_request, res) => res.end("file body"));
+        const run = promisify(execFile);
+        const root = process.cwd();
+        // Inside node_modules, so that the bundle finds the packages it leaves external.
+        const outDir = mkdtempSync(join(root, "node_modules", ".netra-attachment-"));
+        try {
+            const file = join(outDir, "attachment-download.mjs");
+            await run(join(root, "node_modules", ".bin", "esbuild"), [
+                join(root, "src", "__fixtures__", "attachment-download.ts"),
+                "--bundle", "--format=esm", "--platform=node", "--packages=external", "--log-level=error", `--outfile=${file}`,
+            ]);
+            const started = Date.now();
+            const { stdout } = await run(process.execPath, [file], {
+                env: {
+                    FILE_URL: `${files.url}/a`,
+                    NETRA_SIMULATION_ALLOWED_FILE_HOSTS: "127.0.0.1",
+                    NETRA_SIMULATION_FILE_DOWNLOAD_TIMEOUT: "30",
+                },
+            });
+            expect(stdout).toContain("downloaded 1");
+            expect(Date.now() - started).toBeLessThan(20_000);
+        } finally {
+            rmSync(outDir, { recursive: true, force: true });
+        }
+    }, 60_000);
 
     it("counts redirects against the same limit", async () => {
         const files = await serve((request, res) => {

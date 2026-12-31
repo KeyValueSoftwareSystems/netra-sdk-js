@@ -334,6 +334,36 @@ describe("Evaluation dataset writes", () => {
 });
 
 describe("Evaluation.runTestSuite concurrency", () => {
+  it("runs an item's evaluators only once its span has arrived", async () => {
+    const evaluation = new Evaluation(new Config());
+    const events: string[] = [];
+    (evaluation as unknown as { client: Partial<EvaluationHttpClient> }).client = {
+      createRun: async () => ({ id: "run-1" }),
+      postRunItem: async () => "item-1",
+      waitForSpanIngestion: async (spanId) => {
+        expect(spanId).toMatch(/^[0-9a-f]{16}$/);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        events.push("span arrived");
+        return true;
+      },
+      submitLocalEvaluations: async () => ({}),
+      postRunStatus: async () => ({}),
+    };
+    const evaluate = () => {
+      events.push("evaluated");
+      return { evaluatorName: "check", result: true, isPassed: true };
+    };
+
+    await evaluation.runTestSuite(
+      "suite",
+      { items: [{ input: "q" }] } as never,
+      async () => "answer",
+      [{ config: { name: "check", label: "Check", scoreType: "boolean" }, evaluate }],
+    );
+
+    expect(events).toEqual(["span arrived", "evaluated"]);
+  });
+
   it("does not hold an evaluator slot while waiting for a span", async () => {
     const evaluation = new Evaluation(new Config());
     let waiting = 0;
